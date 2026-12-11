@@ -1,0 +1,1364 @@
+package com.watch.procmanager
+
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Path
+import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.Drawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.MotionEvent
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.absoluteOffset
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.AndroidUiDispatcher
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.wear.compose.material.Button
+import androidx.wear.compose.material.ButtonDefaults
+import androidx.wear.compose.material.Chip
+import androidx.wear.compose.material.ChipDefaults
+import androidx.wear.compose.material.CircularProgressIndicator
+import androidx.wear.compose.material.MaterialTheme
+import androidx.wear.compose.material.ScalingLazyColumn
+import androidx.wear.compose.material.ScalingLazyListState
+import androidx.wear.compose.material.SwipeToDismissBox
+import androidx.wear.compose.material.SwipeToDismissValue
+import androidx.wear.compose.material.Text
+import androidx.wear.compose.material.rememberScalingLazyListState
+import androidx.wear.compose.material.rememberSwipeToDismissBoxState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
+
+class MainActivity : ComponentActivity() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    // ---------- UI 状态 ----------
+    private var screen by mutableStateOf("home") // home | list | confirm
+    private var binderAlive by mutableStateOf(false)
+    private var granted by mutableStateOf(false)
+    private var loading by mutableStateOf(false)
+    private var processes by mutableStateOf<List<RunningProcess>>(emptyList())
+    private var mem by mutableStateOf<MemoryInfo?>(null)
+    private var selected by mutableStateOf<RunningProcess?>(null)
+    // 详情页运行明细 / 来源页（list 或 battery，返回时回到对应页）
+    private var appDetail by mutableStateOf<ProcessManager.AppDetail?>(null)
+    private var loadingDetail by mutableStateOf(false)
+    private var detailFrom by mutableStateOf("list")
+    private var icons by mutableStateOf<Map<String, Bitmap>>(emptyMap())
+    private var procScope by mutableStateOf(ProcessManager.SCOPE_THIRD)
+    private var battery by mutableStateOf<ProcessManager.BatteryStatsInfo?>(null)
+    private var loadingBattery by mutableStateOf(false)
+    // 耗电页是否按应用区分显示（关=只显示总体合计）
+    private var batteryPerApp by mutableStateOf(true)
+    // 被锁定的应用（一键清理时跳过），持久化在 SharedPreferences
+    private var lockedApps by mutableStateOf<Set<String>>(emptySet())
+
+    // ---------- 表冠设置 ----------
+    private lateinit var prefs: android.content.SharedPreferences
+    private var rotaryReversed by mutableStateOf(false)
+    private var rotaryStep by mutableStateOf(1) // 0=小 1=中 2=大
+    // 滚动模式：true=平滑惯性（逐帧缓动，丝滑）；false=跟手（每次转动立即移动固定距离）
+    private var smoothScroll by mutableStateOf(true)
+    // 表冠转动触觉反馈开关 + 振动间隔（毫秒，档位见 VIB_INTERVALS）
+    private var rotaryVibrate by mutableStateOf(true)
+    private var vibInterval by mutableStateOf(120)
+    private val vibIntervals = intArrayOf(60, 120, 250, 500)
+
+    /** 当前可见页面的滚动状态，供表冠（rotary）事件驱动 */
+    private var currentScrollState: ScalingLazyListState? = null
+
+    // ---------- 平滑滚动状态机 ----------
+    // 表圈事件比屏幕刷新率高：先把像素累积到 pendingPx，再由一个常驻协程
+    // 每帧按比例消费，形成"先快后慢"的惯性减速，消除一格一格的顿挫感
+    private var pendingPx = 0f
+    private var smoothJob: Job? = null
+    /** AndroidUiDispatcher 自带 MonotonicFrameClock（挂接 Choreographer），供 withFrameNanos 逐帧调度 */
+    private val smoothScope = CoroutineScope(SupervisorJob() + AndroidUiDispatcher.CurrentThread)
+
+    /** 把一次表冠转动换算成像素并滚动当前列表 */
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.action == MotionEvent.ACTION_SCROLL) {
+            val delta = event.getAxisValue(MotionEvent.AXIS_SCROLL)
+            val st = currentScrollState
+            if (delta != 0f && st != null) {
+                val pxPerNotch = 42f * resources.displayMetrics.density
+                val stepMul = when (rotaryStep) {
+                    0 -> 0.5f
+                    2 -> 2f
+                    else -> 1f
+                }
+                val sign = if (rotaryReversed) -1f else 1f
+                val px = delta * pxPerNotch * stepMul * sign
+                vibrateTick()
+                if (smoothScroll) {
+                    enqueueSmoothScroll(st, px)
+                } else {
+                    scope.launch { st.scrollBy(px) }
+                }
+                return true
+            }
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
+    /** 表冠转动的触觉反馈：8ms 短脉冲波形（任何线性马达都响应），间隔可调防快转连震 */
+    private var lastVib = 0L
+    private fun vibrateTick() {
+        if (!rotaryVibrate) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastVib < vibInterval) return
+        lastVib = now
+        try {
+            // API 31+ 必须走 VibratorManager（老渠道在部分新 ROM 上拿到的振动器不生效）
+            val v: Vibrator = if (Build.VERSION.SDK_INT >= 31) {
+                getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(VIBRATOR_SERVICE) as? Vibrator
+            } ?: return
+            // 不用 EFFECT_TICK：三星等设备对预设效果可能静默忽略（不抛异常也无输出）。
+            // 改用显式波形：8ms、幅度按硬件能力控制，物理上必然产生触感
+            val effect = if (v.hasAmplitudeControl()) {
+                VibrationEffect.createWaveform(longArrayOf(0, 8), intArrayOf(0, 120), -1)
+            } else {
+                VibrationEffect.createWaveform(longArrayOf(0, 8), -1)
+            }
+            v.vibrate(effect)
+        } catch (_: Exception) {
+            // 个别设备振动器异常，静默忽略
+        }
+    }
+
+    /** 平滑模式：累积转动量，逐帧按比例消费（指数减速，连续转动时自然加速） */
+    private fun enqueueSmoothScroll(st: ScalingLazyListState, px: Float) {
+        pendingPx += px
+        if (smoothJob?.isActive == true) return
+        smoothJob = smoothScope.launch {
+            try {
+                while (kotlin.math.abs(pendingPx) > 0.5f) {
+                    withFrameNanos { } // 等待下一帧，保证与屏幕刷新同节奏
+                    if (kotlin.math.abs(pendingPx) <= 0.5f) break
+                    val density = resources.displayMetrics.density
+                    // 每帧消费剩余量的 38%：起步快、收尾缓；连续快转时累积量增大、速度随之提高
+                    var c = pendingPx * 0.38f
+                    // 单帧上限，防止快速转动时跳变
+                    val maxPerFrame = 42f * density * 4f
+                    c = c.coerceIn(-maxPerFrame, maxPerFrame)
+                    // 剩余不足 2px 时一次吃完，避免无限小步拖尾
+                    if (kotlin.math.abs(pendingPx) < 2f) c = pendingPx
+                    val consumed = st.scrollBy(c)
+                    pendingPx -= consumed
+                    // 已滚到列表边界、无法再消耗时，清空避免死循环
+                    if (kotlin.math.abs(consumed) < 0.01f) pendingPx = 0f
+                }
+            } finally {
+                pendingPx = 0f
+                smoothJob = null
+            }
+        }
+    }
+
+    // ---------- Shizuku 监听 ----------
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        binderAlive = true
+        refreshPermission()
+    }
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        binderAlive = false
+        granted = false
+    }
+    private val permissionResultListener =
+        Shizuku.OnRequestPermissionResultListener { _ /* requestCode */, grantResult ->
+            refreshPermission()
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                loadProcesses(goList = true)
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // 读取表冠设置
+        prefs = getSharedPreferences("proc_settings", MODE_PRIVATE)
+        rotaryReversed = prefs.getBoolean("rotary_reversed", false)
+        rotaryStep = prefs.getInt("rotary_step", 1)
+        smoothScroll = prefs.getBoolean("smooth_scroll", true)
+        rotaryVibrate = prefs.getBoolean("rotary_vibrate", true)
+        vibInterval = prefs.getInt("vib_interval", 120)
+        batteryPerApp = prefs.getBoolean("battery_per_app", true)
+        lockedApps = prefs.getString("locked_apps", "")!!
+            .split(",").filter { it.isNotBlank() }.toSet()
+
+        // 注册监听（sticky：立即回调一次当前状态）
+        Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
+        Shizuku.addBinderDeadListener(binderDeadListener)
+        Shizuku.addRequestPermissionResultListener(permissionResultListener)
+
+        refreshPermission()
+
+        setContent {
+            MaterialTheme {
+                App()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        Shizuku.removeRequestPermissionResultListener(permissionResultListener)
+        Shizuku.removeBinderDeadListener(binderDeadListener)
+        Shizuku.removeBinderReceivedListener(binderReceivedListener)
+        smoothScope.cancel()
+        scope.cancel()
+    }
+
+    // ---------- 逻辑 ----------
+
+    private fun refreshPermission() {
+        // 后台线程做 binder 调用，避免拖慢冷启动首帧
+        scope.launch(Dispatchers.IO) {
+            val g = ShizukuHelper.isGranted()
+            // 已授权时顺手把内存概况也取回来，主页打开即显示（后台线程，不影响流畅度）
+            val m = if (g) {
+                try {
+                    ProcessManager.readMemoryInfo()
+                } catch (e: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            withContext(Dispatchers.Main) {
+                granted = g
+                if (m != null) mem = m
+            }
+        }
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * 打开某应用的详情页。from 指明来源页（list / battery），返回时回到原处。
+     * 若来自动画耗电页，可能没有对应 RunningProcess，则临时构造一个。
+     * 同时按包名异步采集内存/CPU/前后台时间明细。
+     */
+    private fun openAppDetail(pkg: String, label: String, from: String) {
+        detailFrom = from
+        appDetail = null
+        // 进程列表里已经在跑的应用，带上真实 pid/rss；否则构造占位
+        selected = processes.firstOrNull { it.packageName == pkg }
+            ?: RunningProcess(pkg, label, emptyList(), 0L)
+        screen = "confirm"
+        loadingDetail = true
+        scope.launch(Dispatchers.IO) {
+            val detail = try {
+                ProcessManager.collectAppDetail(pkg)
+            } catch (e: Exception) {
+                null
+            }
+            withContext(Dispatchers.Main) {
+                loadingDetail = false
+                appDetail = detail
+            }
+        }
+    }
+
+    /** 切换应用的"一键清理保护锁"，状态持久化 */
+    private fun toggleLock(pkg: String) {
+        val nowLocked = pkg !in lockedApps
+        lockedApps = if (nowLocked) lockedApps + pkg else lockedApps - pkg
+        prefs.edit().putString("locked_apps", lockedApps.joinToString(",")).apply()
+        toast(if (nowLocked) "已锁定，一键清理将跳过此应用" else "已解锁，一键清理会清理此应用")
+    }
+
+    private fun loadProcesses(goList: Boolean) {
+        if (loading) return
+        loading = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                if (!ShizukuHelper.isGranted()) {
+                    withContext(Dispatchers.Main) { loading = false }
+                    return@launch
+                }
+                // 单次 shell 命令取回内存 + 进程数据（v1.3 性能优化）
+                val snap = ProcessManager.collectSnapshot(applicationContext, procScope)
+                // 解析每个应用的真实图标（等比缩放 + 圆形裁剪，与启动器显示一致）
+                val iconMap = HashMap<String, Bitmap>()
+                for (p in snap.processes) {
+                    try {
+                        iconMap[p.packageName] =
+                            renderIcon(packageManager.getApplicationIcon(p.packageName))
+                    } catch (e: Exception) {
+                        // 找不到图标就跳过，列表显示时回退为首字母
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    mem = snap.mem
+                    processes = snap.processes
+                    // 合并而非覆盖：避免把耗电页已加载的图标冲掉
+                    icons = icons + iconMap
+                    loading = false
+                    if (goList) screen = "list"
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    loading = false
+                    toast("读取失败：${e.javaClass.simpleName}${e.message?.let { ": $it" } ?: ""}")
+                }
+            }
+        }
+    }
+
+    /**
+     * 把任意 Drawable 渲染成 48x48 位图：
+     * - 普通图标：等比缩放居中（修复旧版只设宽度导致的椭圆变形）
+     * - 自适应图标（AdaptiveIconDrawable）：铺满后按圆形裁剪，与启动器显示一致
+     */
+    private fun renderIcon(drawable: Drawable, size: Int = 48): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        if (Build.VERSION.SDK_INT >= 26 && drawable is AdaptiveIconDrawable) {
+            val circle = Path().apply {
+                addCircle(size / 2f, size / 2f, size / 2f, Path.Direction.CW)
+            }
+            canvas.save()
+            canvas.clipPath(circle)
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+            canvas.restore()
+        } else {
+            val w = drawable.intrinsicWidth.takeIf { it > 0 } ?: size
+            val h = drawable.intrinsicHeight.takeIf { it > 0 } ?: size
+            val scale = minOf(size.toFloat() / w, size.toFloat() / h)
+            val dw = (w * scale).toInt().coerceAtLeast(1)
+            val dh = (h * scale).toInt().coerceAtLeast(1)
+            drawable.setBounds((size - dw) / 2, (size - dh) / 2, (size + dw) / 2, (size + dh) / 2)
+            drawable.draw(canvas)
+        }
+        return bmp
+    }
+
+    private fun runAction(pkg: String, buildCmd: (String) -> String, successMsg: String) {
+        loading = true
+        scope.launch(Dispatchers.IO) {
+            val out = try {
+                ProcessManager.runShell(buildCmd(pkg))
+            } catch (e: Exception) {
+                "error: ${e.javaClass.simpleName}: ${e.message}"
+            }
+            val ok = ProcessManager.isOk(out)
+            withContext(Dispatchers.Main) {
+                loading = false
+                toast(if (ok) successMsg else "执行失败，请确认 Shizuku/Whizuku 正在运行且已授权")
+                screen = "list"
+                loadProcesses(goList = false)
+            }
+        }
+    }
+
+    // ---------- UI ----------
+
+    @Composable
+    private fun App() {
+        when (screen) {
+            "list" -> SwipeBack({ screen = "home" }) { ListScreen() }
+            "confirm" -> SwipeBack({ screen = detailFrom }) { ConfirmScreen() }
+            "battery" -> SwipeBack({ screen = "home" }) { BatteryScreen() }
+            "breset" -> SwipeBack({ screen = "battery" }) { BatteryResetScreen() }
+            "about" -> SwipeBack({ screen = "home" }) { AboutScreen() }
+            else -> HomeScreen()
+        }
+    }
+
+    /**
+     * 侧滑返回：页面本体跟手向右滑动，背后不渲染任何内容（透明背景），
+     * 松手时超过阈值则动画滑出屏外再返回，否则弹性回弹。
+     * 不用系统 SwipeToDismissBox：其边缘触点在小米 Watch 5 上被固件吞掉，
+     * 自绘手势监听整个页面，任何位置右滑都能触发。
+     */
+    @Composable
+    private fun SwipeBack(onBack: () -> Unit, content: @Composable () -> Unit) {
+        val slideX = remember { Animatable(0f) }
+        val scope = rememberCoroutineScope()
+        val widthPx = with(LocalDensity.current) {
+            LocalConfiguration.current.screenWidthDp.dp.toPx()
+        }
+        val threshold = widthPx * 0.35f
+        Box(
+            Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { scope.launch { slideX.snapTo(0f) } },
+                        onHorizontalDrag = { change, amount ->
+                            change.consume()
+                            // 跟手：页面实时跟随手指向右移动（只允许右滑）
+                            val next = (slideX.value + amount).coerceIn(0f, widthPx)
+                            scope.launch { slideX.snapTo(next) }
+                        },
+                        onDragEnd = {
+                            scope.launch {
+                                if (slideX.value >= threshold) {
+                                    // 滑出屏外（快速平滑动画），动画结束后切页
+                                    slideX.animateTo(widthPx, tween(180, easing = FastOutSlowInEasing))
+                                    onBack()
+                                } else {
+                                    // 未达阈值：弹性回弹
+                                    slideX.animateTo(0f, spring())
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            scope.launch { slideX.animateTo(0f, spring()) }
+                        }
+                    )
+                }
+                .absoluteOffset { IntOffset(slideX.value.toInt(), 0) }
+        ) { content() }
+    }
+
+    private fun scopeLabel(s: Int): String = when (s) {
+        ProcessManager.SCOPE_ALL -> "全部应用"
+        ProcessManager.SCOPE_SYSTEM -> "仅系统应用"
+        else -> "第三方应用"
+    }
+
+    private fun formatUptime(sec: Long): String {
+        val d = sec / 86400
+        val h = (sec % 86400) / 3600
+        val m = (sec % 3600) / 60
+        return when {
+            d > 0 -> "${d}天${h}小时${m}分"
+            h > 0 -> "${h}小时${m}分"
+            else -> "${m}分钟"
+        }
+    }
+
+    /** 明细时长：CPU 等较短时间显示到秒，较长显示到分 */
+    private fun detailDuration(sec: Long): String = when {
+        sec < 0 -> "不支持"
+        sec < 60 -> "${sec}秒"
+        sec < 3600 -> "${sec / 60}分${sec % 60}秒"
+        sec < 86400 -> "${sec / 3600}小时${(sec % 3600) / 60}分"
+        else -> formatUptime(sec)
+    }
+
+    private fun loadBattery() {
+        if (loadingBattery) return
+        loadingBattery = true
+        scope.launch(Dispatchers.IO) {
+            val b = try {
+                // 与首页进程范围联动：第三方 / 全部 / 系统
+                ProcessManager.collectBattery(applicationContext, procScope)
+            } catch (e: Exception) {
+                null
+            }
+            // 耗电页也需要图标：为统计到的应用补加载真实图标。
+            // 此前 icons 缓存只在 loadProcesses() 里填充，导致没进过"查看进程"时
+            // 耗电页只有首字文字没有图标，这里独立补齐，两处互不依赖。
+            val extraIcons = HashMap<String, Bitmap>()
+            b?.drains?.forEach { d ->
+                if (d.packageName !in icons) {
+                    try {
+                        extraIcons[d.packageName] =
+                            renderIcon(packageManager.getApplicationIcon(d.packageName))
+                    } catch (_: Exception) {
+                        // 取不到图标则让 AppIcon 回退显示首字
+                    }
+                }
+            }
+            withContext(Dispatchers.Main) {
+                loadingBattery = false
+                if (b != null) {
+                    if (extraIcons.isNotEmpty()) icons = icons + extraIcons
+                    battery = b
+                } else {
+                    toast("读取耗电数据失败，请确认 Shizuku/Whizuku 正在运行且已授权")
+                }
+            }
+        }
+    }
+
+    private fun runBatteryReset() {
+        loadingBattery = true
+        scope.launch(Dispatchers.IO) {
+            // CPU 估算模式在应用内累计，走应用内重置；系统模式走 batterystats --reset
+            val isCpu = battery?.source == ProcessManager.BATTERY_SOURCE_CPU
+            val ok = try {
+                if (isCpu) {
+                    ProcessManager.resetCpuAccumulation(applicationContext)
+                    true
+                } else {
+                    ProcessManager.resetBatteryStats()
+                }
+            } catch (e: Exception) {
+                false
+            }
+            withContext(Dispatchers.Main) {
+                loadingBattery = false
+                screen = "battery"
+                if (ok) {
+                    battery = null
+                    toast("已重置，之后从现在开始计量")
+                    loadBattery()
+                } else {
+                    toast("重置失败，请确认已授权")
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun HomeScreen() {
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
+            item {
+                Text(
+                    "手表进程管家",
+                    fontSize = 18.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                val status = when {
+                    !binderAlive -> "未检测到 Shizuku / Whizuku 服务"
+                    granted -> "已授权，可管理进程"
+                    else -> "服务运行中，尚未授权"
+                }
+                Text(status, fontSize = 12.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
+            }
+            if (!binderAlive) {
+                item {
+                    Text(
+                        "请先启动手表上的 Shizuku 或 Whizuku\n（用哪种方式激活均可，启动后回到本应用自动识别）",
+                        fontSize = 10.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+            if (binderAlive && !granted) {
+                if (ShizukuHelper.shouldShowRationale()) {
+                    item {
+                        Text(
+                            "权限曾被拒绝\n请在 Shizuku/Whizuku 应用设置中允许本应用，或点下方按钮再次申请",
+                            fontSize = 10.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+                item {
+                    Chip(
+                        onClick = { ShizukuHelper.requestPermission() },
+                        label = { Text("申请 Shizuku / Whizuku 权限") },
+                        colors = ChipDefaults.primaryChipColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+            item {
+                Chip(
+                    onClick = { loadProcesses(goList = true) },
+                    enabled = granted && !loading,
+                    label = { Text(if (loading) "读取中…" else "查看后台进程") },
+                    colors = ChipDefaults.primaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = {
+                        runAction("", { ProcessManager.killThirdParty(lockedApps) }, "已清理第三方后台")
+                    },
+                    enabled = granted && !loading,
+                    label = { Text("一键清理后台") },
+                    secondaryLabel = {
+                        Text(
+                            if (lockedApps.isEmpty()) "仅第三方应用，不碰系统应用"
+                            else "仅第三方 · 跳过 ${lockedApps.size} 个锁定应用",
+                            maxLines = 1
+                        )
+                    },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = {
+                        procScope = (procScope + 1) % 3
+                        // 范围变了，耗电统计同步失效，进耗电页时按新范围重新加载
+                        battery = null
+                        // 已经加载过列表就按新范围静默刷新
+                        if (processes.isNotEmpty() && !loading) loadProcesses(goList = false)
+                    },
+                    enabled = granted,
+                    label = { Text("进程范围：${scopeLabel(procScope)}") },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = {
+                        screen = "battery"
+                        if (battery == null && !loadingBattery) loadBattery()
+                    },
+                    enabled = granted,
+                    label = { Text("耗电统计 / 运行时间") },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = { screen = "about" },
+                    label = { Text("关于 / 设置") },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            mem?.let { m ->
+                item {
+                    Text(
+                        "内存：${m.usedPercent}% 已用（剩余 ${m.availableKb / 1024} MB）",
+                        fontSize = 10.sp,
+                        modifier = Modifier.fillMaxWidth(),
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+            item {
+                Text(
+                    if (ShizukuHelper.uid() == 0) "当前为 ROOT 身份" else "当前为 ADB 身份",
+                    fontSize = 9.sp,
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+    }
+
+    /** 顶部居中的小圆返回箭头（圆屏友好：显示在屏幕正中轴线上）；raise 可上移留顶部空间 */
+    @Composable
+    private fun BackArrow(onBack: () -> Unit, raise: Dp = 0.dp) {
+        Box(
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp).offset(y = -raise),
+            contentAlignment = Alignment.Center
+        ) {
+            Button(
+                onClick = onBack,
+                modifier = Modifier.size(34.dp),
+                colors = ButtonDefaults.iconButtonColors()
+            ) {
+                Text("←", fontSize = 15.sp, textAlign = TextAlign.Center)
+            }
+        }
+    }
+
+    @Composable
+    private fun ListScreen() {
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
+            item { BackArrow(onBack = { screen = "home" }) }
+            item {
+                Text(
+                    "进程 ${processes.size} 个（${scopeLabel(procScope)}）",
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (loading) {
+                item {
+                    CircularProgressIndicator(modifier = Modifier.fillMaxWidth().padding(8.dp))
+                }
+            }
+            items(processes.size) { i ->
+                val p = processes[i]
+                Chip(
+                    onClick = { openAppDetail(p.packageName, p.label, "list") },
+                    icon = { AppIcon(p.packageName, p.label) },
+                    // 名字占满剩余宽度，锁标志顶到整行最右（紧跟名字后面）
+                    label = {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(p.label, maxLines = 1, modifier = Modifier.weight(1f))
+                            if (p.packageName in lockedApps) {
+                                Spacer(Modifier.size(4.dp))
+                                LockIcon(locked = true, size = 12.dp)
+                            }
+                        }
+                    },
+                    secondaryLabel = {
+                        Text("PID ${p.pids.joinToString("/")} · ${p.rssKb / 1024} MB", maxLines = 1)
+                    },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (processes.isEmpty() && !loading) {
+                item { Text("暂无后台进程", fontSize = 12.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center) }
+            }
+            item {
+                Chip(
+                    onClick = { screen = "home" },
+                    label = { Text("返回") },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+
+    /** 应用图标：优先显示真实图标，找不到时回退为应用名首字；size 可放大 */
+    @Composable
+    private fun AppIcon(pkg: String, label: String, size: Dp = 24.dp) {
+        val bmp = icons[pkg]
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = null,
+                modifier = Modifier.size(size)
+            )
+        } else {
+            Text(label.take(1), fontSize = (size.value * 0.66f).sp)
+        }
+    }
+
+    /**
+     * 矢量锁图标（自绘，不依赖 emoji 字体）：
+     * 两种状态共用同一个挂锁轮廓，区别只在锁体是否填充。
+     * - locked = true：锁体实心填充
+     * - locked = false：只描边，中间留空（空心锁）
+     */
+    @Composable
+    private fun LockIcon(locked: Boolean, size: androidx.compose.ui.unit.Dp = 18.dp) {
+        val tint = MaterialTheme.colors.onSurface
+        androidx.compose.foundation.Canvas(modifier = Modifier.size(size)) {
+            val w = this.size.width
+            val h = this.size.height
+            val strokeW = w * 0.095f
+            // 锁体：位于下半部，圆角矩形
+            val bodyW = w * 0.76f
+            val bodyH = h * 0.46f
+            val bodyLeft = (w - bodyW) / 2f
+            val bodyTop = h * 0.48f
+            val corner = w * 0.135f
+            // 锁梁：上半圆，圆心落在锁体顶部中线上
+            val sr = bodyW * 0.31f
+            drawArc(
+                color = tint,
+                startAngle = 180f,
+                sweepAngle = 180f,
+                useCenter = false,
+                topLeft = Offset(w / 2f - sr, bodyTop - sr),
+                size = Size(sr * 2f, sr * 2f),
+                style = Stroke(width = strokeW, cap = StrokeCap.Round)
+            )
+            if (locked) {
+                // 已锁：实心锁体
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(bodyLeft, bodyTop),
+                    size = Size(bodyW, bodyH),
+                    cornerRadius = CornerRadius(corner, corner)
+                )
+            } else {
+                // 未锁：只画边框，中间留空
+                drawRoundRect(
+                    color = tint,
+                    topLeft = Offset(bodyLeft, bodyTop),
+                    size = Size(bodyW, bodyH),
+                    cornerRadius = CornerRadius(corner, corner),
+                    style = Stroke(width = strokeW)
+                )
+            }
+        }
+    }
+
+    private fun stepLabel(s: Int): String = when (s) {
+        0 -> "小（慢）"
+        2 -> "大（快）"
+        else -> "中"
+    }
+
+    @Composable
+    private fun AboutScreen() {
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
+            item { BackArrow(onBack = { screen = "home" }) }
+            item {
+                Text(
+                    "关于",
+                    fontSize = 15.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Text(
+                    "手表进程管家",
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Text(
+                    "v${BuildConfig.VERSION_NAME}（build ${BuildConfig.VERSION_CODE}）",
+                    fontSize = 10.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Text(
+                    "通过 Shizuku / Whizuku 以 shell 身份\n管理 Wear OS 手表的后台进程",
+                    fontSize = 9.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // ---- 表冠 / 表圈设置（从原设置页移入） ----
+            item {
+                Text(
+                    "表冠 / 表圈",
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = {
+                        smoothScroll = !smoothScroll
+                        prefs.edit().putBoolean("smooth_scroll", smoothScroll).apply()
+                    },
+                    label = { Text(if (smoothScroll) "滚动模式：平滑惯性" else "滚动模式：跟手") },
+                    secondaryLabel = {
+                        Text(
+                            if (smoothScroll) "逐帧缓动，转动更丝滑\n点按切回跟手模式"
+                            else "每次转动立即移动固定距离\n点按切换到平滑惯性",
+                            maxLines = 2
+                        )
+                    },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = {
+                        rotaryVibrate = !rotaryVibrate
+                        prefs.edit().putBoolean("rotary_vibrate", rotaryVibrate).apply()
+                    },
+                    label = { Text(if (rotaryVibrate) "表冠振动：开" else "表冠振动：关") },
+                    secondaryLabel = { Text("转动表圈/表冠时轻触反馈", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = {
+                        vibInterval = vibIntervals[(vibIntervals.indexOf(vibInterval) + 1) % vibIntervals.size]
+                        prefs.edit().putInt("vib_interval", vibInterval).apply()
+                    },
+                    enabled = rotaryVibrate,
+                    label = { Text("振动间隔：${vibInterval}ms") },
+                    secondaryLabel = { Text("转快时的震动频率，点按切换\n60=密集 / 120=适中 / 250=稀疏 / 500=很低", maxLines = 2) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = {
+                        rotaryReversed = !rotaryReversed
+                        prefs.edit().putBoolean("rotary_reversed", rotaryReversed).apply()
+                    },
+                    label = { Text(if (rotaryReversed) "旋转方向：反转" else "旋转方向：正向") },
+                    secondaryLabel = { Text("点按切换（正转下滚 / 反转上滚）", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = {
+                        rotaryStep = (rotaryStep + 1) % 3
+                        prefs.edit().putInt("rotary_step", rotaryStep).apply()
+                    },
+                    label = { Text("转动步进：${stepLabel(rotaryStep)}") },
+                    secondaryLabel = { Text("每格滚动的距离，点按循环切换", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Text(
+                    "三星虚拟旋转表圈与小米等实体表冠\n在系统中上报同一种旋转输入，本应用统一适配。\n\"平滑惯性\"为逐帧缓动滚动，更丝滑；\n若觉得拖尾过长可切回\"跟手\"模式。",
+                    fontSize = 9.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // ---- 反馈 ----
+            item {
+                Text(
+                    "反馈",
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = { openFeedbackMail() },
+                    label = { Text("发送反馈邮件") },
+                    secondaryLabel = { Text("xmm@fnnasnas.qzz.io", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // ---- 开发者信息（左：文字；右：QQ 头像） ----
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Start
+                ) {
+                    Column(horizontalAlignment = Alignment.Start) {
+                        Text("开发者", fontSize = 10.sp, textAlign = TextAlign.Start)
+                        Text("@小喵咪", fontSize = 12.sp, textAlign = TextAlign.Start)
+                    }
+                    Spacer(Modifier.size(8.dp))
+                    Image(
+                        painter = painterResource(R.drawable.qq_avatar),
+                        contentDescription = "开发者 QQ 头像",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                    )
+                    Spacer(Modifier.size(6.dp))
+                    Text("& AI", fontSize = 11.sp, textAlign = TextAlign.Start)
+                }
+            }
+            item {
+                Chip(
+                    onClick = { screen = "home" },
+                    label = { Text("返回") },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+
+    /** 打开系统邮件应用，收件人已填好；手表上没有邮件应用时给出提示 */
+    private fun openFeedbackMail() {
+        val intent = Intent(Intent.ACTION_SENDTO).apply {
+            data = Uri.parse("mailto:xmm@fnnasnas.qzz.io")
+            putExtra(Intent.EXTRA_EMAIL, arrayOf("xmm@fnnasnas.qzz.io"))
+            putExtra(Intent.EXTRA_SUBJECT, "手表进程管家反馈 (v${BuildConfig.VERSION_NAME})")
+        }
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            toast("手表上未找到邮件应用\n也可在手机邮件中发送至 xmm@fnnasnas.qzz.io")
+        }
+    }
+
+    @Composable
+    private fun BatteryScreen() {
+        val b = battery
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
+            item { BackArrow(onBack = { screen = "home" }) }
+            item {
+                Text(
+                    if (battery?.source == ProcessManager.BATTERY_SOURCE_CPU)
+                        "耗电估算（基于 CPU 时间）"
+                    else "耗电统计（系统计量）",
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (loadingBattery) {
+                item {
+                    CircularProgressIndicator(modifier = Modifier.fillMaxWidth().padding(8.dp))
+                }
+            }
+            // 区分应用开关（放在页面上方，紧随标题）
+            item {
+                Chip(
+                    onClick = {
+                        batteryPerApp = !batteryPerApp
+                        prefs.edit().putBoolean("battery_per_app", batteryPerApp).apply()
+                    },
+                    label = { Text(if (batteryPerApp) "区分应用：开" else "区分应用：关") },
+                    secondaryLabel = {
+                        Text(
+                            if (batteryPerApp) "逐应用显示耗电排行" else "只显示总体耗电合计",
+                            maxLines = 1
+                        )
+                    },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            b?.let {
+                item {
+                    Text(
+                        if (it.level >= 0) "当前电量 ${it.level}%" else "当前电量未知",
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                item {
+                    Text(
+                        "开机已运行 ${formatUptime(it.uptimeSeconds)}",
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (it.drains.isEmpty()) {
+                    item {
+                        Text(
+                            if (it.source == ProcessManager.BATTERY_SOURCE_CPU)
+                                "首次打开正在记录基准\n正常使用一段时间后再回来查看\n（按各应用 CPU 时间换算，为估算值）"
+                            else
+                                "暂无分应用耗电数据\n系统尚未生成统计，可点下方\"重置起点\"\n后正常使用一段时间再回来看",
+                            fontSize = 10.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                } else if (!batteryPerApp) {
+                    item {
+                        Text(
+                            (if (it.source == ProcessManager.BATTERY_SOURCE_CPU) "合计估算耗电" else "合计耗电") +
+                                String.format(java.util.Locale.US, "%.1f mAh", it.drains.sumOf { d -> d.mah }),
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                } else {
+                    if (it.source == ProcessManager.BATTERY_SOURCE_CPU) {
+                        item {
+                            Text(
+                                "该手表不支持系统分应用计量\n以下为按 CPU 时间换算的估算值",
+                                fontSize = 9.sp,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                    items(it.drains.size) { i ->
+                        val d = it.drains[i]
+                        Chip(
+                            onClick = { openAppDetail(d.packageName, d.label, "battery") },
+                            icon = { AppIcon(d.packageName, d.label) },
+                            label = { Text(d.label, maxLines = 1) },
+                            secondaryLabel = {
+                                Text(
+                                    String.format(java.util.Locale.US, "%.1f mAh", d.mah),
+                                    maxLines = 1
+                                )
+                            },
+                            colors = ChipDefaults.secondaryChipColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+            item {
+                Chip(
+                    onClick = { screen = "breset" },
+                    label = { Text("重置统计起点") },
+                    colors = ChipDefaults.primaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = { screen = "home" },
+                    label = { Text("返回") },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun BatteryResetScreen() {
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
+            item { BackArrow(onBack = { screen = "battery" }) }
+            item {
+                Text(
+                    "重置耗电统计起点？",
+                    fontSize = 15.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Text(
+                    "重置后，耗电数据将从现在开始重新计量",
+                    fontSize = 10.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = { runBatteryReset() },
+                    label = { Text("重置") },
+                    colors = ChipDefaults.primaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = { screen = "battery" },
+                    label = { Text("取消") },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+
+    @Composable
+    private fun ConfirmScreen() {
+        val p = selected ?: return
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
+            // 返回箭头上移，给顶部留出空间；返回来源页（列表或耗电）
+            item { BackArrow({ screen = detailFrom }, raise = 10.dp) }
+            item {
+                // 用 Box 叠层：图标绝对居中并可放大，锁独立固定在最右，互不牵连
+                Box(Modifier.fillMaxWidth().height(56.dp)) {
+                    Box(Modifier.align(Alignment.Center)) {
+                        AppIcon(p.packageName, p.label, size = 42.dp)
+                    }
+                    // 锁图标：点按锁定/解锁，锁定后一键清理不碰这个应用
+                    // 同一把锁的两种状态：锁定=实心，未锁=空心描边
+                    Button(
+                        onClick = { toggleLock(p.packageName) },
+                        modifier = Modifier.align(Alignment.CenterEnd).size(34.dp),
+                        colors = ButtonDefaults.iconButtonColors()
+                    ) {
+                        LockIcon(locked = p.packageName in lockedApps, size = 18.dp)
+                    }
+                }
+            }
+            item {
+                Text(
+                    if (p.packageName in lockedApps) "已锁定 · 一键清理会跳过" else "未锁定 · 点锁图标可保护此应用",
+                    fontSize = 9.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Text(
+                    p.label,
+                    fontSize = 16.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Text(
+                    p.packageName,
+                    fontSize = 9.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // 运行明细：内存 / CPU / 前后台时间 / 本次运行
+            item {
+                Text(
+                    "运行明细",
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            if (loadingDetail) {
+                item {
+                    CircularProgressIndicator(modifier = Modifier.fillMaxWidth().padding(8.dp))
+                }
+            } else if (appDetail == null) {
+                item {
+                    Text(
+                        "明细读取失败\n请确认 Shizuku/Whizuku 已授权",
+                        fontSize = 9.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            } else {
+                appDetail?.let { d ->
+                    item {
+                        Chip(
+                            onClick = {},
+                            label = { Text("内存 ${String.format(java.util.Locale.US, "%.1f", d.memoryKb / 1024.0)} MB") },
+                            secondaryLabel = { Text("当前实际占用（RSS）", maxLines = 1) },
+                            colors = ChipDefaults.secondaryChipColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    item {
+                        Chip(
+                            onClick = {},
+                            label = { Text("CPU ${detailDuration(d.cpuSeconds)}") },
+                            secondaryLabel = { Text("累计占用处理器时间", maxLines = 1) },
+                            colors = ChipDefaults.secondaryChipColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    item {
+                        Chip(
+                            onClick = {},
+                            label = { Text("前台 ${detailDuration(d.foregroundSeconds)}") },
+                            secondaryLabel = { Text("系统统计的前台时长", maxLines = 1) },
+                            colors = ChipDefaults.secondaryChipColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    item {
+                        Chip(
+                            onClick = {},
+                            label = { Text("后台 ${detailDuration(d.backgroundSeconds)}") },
+                            secondaryLabel = { Text("后台时长（本次运行估）", maxLines = 1) },
+                            colors = ChipDefaults.secondaryChipColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    item {
+                        Chip(
+                            onClick = {},
+                            label = { Text("本次运行 ${detailDuration(d.aliveSeconds)}") },
+                            secondaryLabel = { Text("当前进程存活时长", maxLines = 1) },
+                            colors = ChipDefaults.secondaryChipColors(),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+            item {
+                Chip(
+                    onClick = { runAction(p.packageName, { "am kill $it" }, "已结束后台进程") },
+                    label = { Text("结束后台进程") },
+                    secondaryLabel = { Text("安全：不影响前台", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = { runAction(p.packageName, { "am force-stop $it" }, "已强制停止") },
+                    label = { Text("强制停止") },
+                    secondaryLabel = { Text("彻底：含前台与通知", maxLines = 1) },
+                    colors = ChipDefaults.primaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = { screen = detailFrom },
+                    label = { Text("返回") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}

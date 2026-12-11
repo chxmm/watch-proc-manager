@@ -1,0 +1,24 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 深色底（同启动器顶部图标：深灰黑渐变） -->
+    <path android:pathData="M0,0 h108 v108 h-108 z">
+        <aapt:attr xmlns:aapt="http://schemas.android.com/aapt" name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="30"
+                android:startY="15"
+                android:endX="80"
+                android:endY="95">
+                <item
+                    android:offset="0"
+                    android:color="#3C3C42" />
+                <item
+                    android:offset="1"
+                    android:color="#1B1B1F" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

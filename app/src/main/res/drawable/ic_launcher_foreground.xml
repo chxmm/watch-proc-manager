@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 白色大圆 + 右后方灰色小圆（复刻启动器顶部那个图标的样式） -->
+    <path
+        android:fillColor="#7C7C84"
+        android:pathData="M68,48 m-8,0 a8,8 0 1,1 16,0 a8,8 0 1,1 -16,0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M51,55 m-15,0 a15,15 0 1,1 30,0 a15,15 0 1,1 -30,0" />
+</vector>
