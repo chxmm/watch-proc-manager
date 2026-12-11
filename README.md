@@ -12,6 +12,8 @@
 - **表冠 / 表圈自定义** — 滚动模式、表冠振动、旋转方向、转动步进均可调
 - **丝滑滑动返回** — 跟随手势的右滑返回动画，适配多机型
 
+**下载安装**：[v2.4.0 APK 安装包](apk/watch-procmanager-v2.4.0.apk)（约 1.7 MB，点开后选「Raw / 下载」）
+
 **适配机型**：三星 Galaxy Watch 4/5/6/7/Ultra、OPPO Watch 3/4 Pro、小米 Watch 5/S（Wear OS 版）
 **技术栈**：Kotlin · Wear Compose · Shizuku API · Gradle 8.7
 **开源协议**：MIT

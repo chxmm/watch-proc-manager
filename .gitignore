@@ -10,5 +10,6 @@
 app/build/
 # 本地构建产物与安装包
 *.apk
+!apk/*.apk
 *.zip
 *.aab
