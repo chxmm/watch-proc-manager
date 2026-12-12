@@ -15,7 +15,7 @@
 
 **下载安装**：[v2.5.0 APK 安装包](apk/watch-procmanager-v2.5.0.apk)（约 1 MB，点开后选「Raw / 下载」）
 
-**适配机型**：三星 Galaxy Watch 4/5/6/7/Ultra、OPPO Watch 3/4 Pro、小米 Watch 5/S（Wear OS 版）
+**适配机型**：三星 Galaxy Watch 4/5/6/7/Ultra、OPPO Watch 3/4 Pro、小米 Watch 5 / Watch 1（含国际版，S 系列不支持）
 **技术栈**：Kotlin · Wear Compose · Shizuku API · Gradle 8.7
 **开源协议**：MIT
 
@@ -37,11 +37,11 @@
 |---|---|---|---|
 | 三星 Galaxy Watch 4/5/6/7、Ultra | Wear OS（One UI Watch） | 设置 → 关于手表 → 软件信息 → 连点"软件版本"5 次 | 无线调试（Wi-Fi） |
 | OPPO Watch 3 / 3 Pro / 4 Pro | Android 底层 ColorOS Watch | 设置 → 其他设置 → 关于手表 → 版本信息 → 连点"版本号"5 次 | USB（充电底座连电脑）或无线调试 |
-| 小米手表 Watch 5 / S 系列（Wear OS 版本） | Wear OS | 设置 → 系统 → 关于 → 连点"版本号"7 次 | 无线调试（WLAN 调试） |
+| 小米手表 Watch 5 / Watch 1（含国际版，Wear OS 版本） | Wear OS | 设置 → 系统 → 关于 → 连点"版本号"7 次 | 无线调试（WLAN 调试） |
 
 > ⚠️ 注意：OPPO Watch Free、一加手表等 **RTOS（非安卓）系统**的手表无法使用本应用；
-> 小米部分 S 系列为 Vela/HyperOS 自研系统，同样不适用。判断方法：设置里能找到
-> "关于手表/版本号"并有"开发者模式"提示、支持 ADB 调试的，基本都是安卓底层，可用。
+> 小米 **S 系列不支持**（Vela/HyperOS 自研系统），仅 Watch 5、Watch 1 可用。
+> 判断方法：设置里能找到"关于手表/版本号"并有"开发者模式"提示、支持 ADB 调试的，基本都是安卓底层，可用。
 >
 > 本应用不依赖 Google 服务、不依赖应用商店，APK 侧载即可安装。
 
