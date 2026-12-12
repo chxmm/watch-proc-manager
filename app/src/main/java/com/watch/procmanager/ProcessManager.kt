@@ -89,7 +89,11 @@ object ProcessManager {
         tErr.start()
         tOut.join(15_000)
         tErr.join(15_000)
-        process.waitFor()
+        // 兜底：命令若挂起，限时 5 秒后强制销毁，避免无限阻塞
+        if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+            process.destroyForcibly()
+            process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+        }
         return if (err.isBlank()) out.toString().trim()
         else (out.toString() + "\n[stderr]\n" + err.toString()).trim()
     }

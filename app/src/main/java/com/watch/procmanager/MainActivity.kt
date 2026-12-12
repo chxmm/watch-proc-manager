@@ -24,6 +24,8 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Box
@@ -432,6 +434,7 @@ class MainActivity : ComponentActivity() {
             "battery" -> SwipeBack({ screen = "home" }) { BatteryScreen() }
             "breset" -> SwipeBack({ screen = "battery" }) { BatteryResetScreen() }
             "about" -> SwipeBack({ screen = "home" }) { AboutScreen() }
+            "reward" -> SwipeBack({ screen = "about" }) { RewardScreen() }
             else -> HomeScreen()
         }
     }
@@ -1021,12 +1024,117 @@ class MainActivity : ComponentActivity() {
                     Text("& AI", fontSize = 11.sp, textAlign = TextAlign.Start)
                 }
             }
+            // ---- 赞赏入口 ----
+            item {
+                Chip(
+                    onClick = { screen = "reward" },
+                    label = { Text("❤ 赞赏作者") },
+                    secondaryLabel = { Text("觉得好用？请作者喝杯咖啡", maxLines = 1) },
+                    colors = ChipDefaults.primaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
             item {
                 Chip(
                     onClick = { screen = "home" },
                     label = { Text("返回") },
                     colors = ChipDefaults.secondaryChipColors(),
                     modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+
+    /** 赞赏页：展示微信 / 支付宝赞赏码，点击可放大 */
+    @Composable
+    private fun RewardScreen() {
+        var zoomPkg by remember { mutableStateOf<String?>(null) } // null | wechat | alipay
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
+            item { BackArrow(onBack = { screen = "about" }) }
+            item {
+                Text(
+                    "赞赏码",
+                    fontSize = 15.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Text(
+                    "做这个软件花费了作者很多心血，跟 AI 也大战过很多回，手表都差点被老师收了。如果你觉得这个软件好用的话，感谢你赞助我；如果你有什么要求或者需求，也可以跟我一并提出来。",
+                    fontSize = 9.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp)
+                )
+            }
+            item {
+                Text(
+                    "点击码即可放大",
+                    fontSize = 9.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("微信赞赏码", fontSize = 10.sp)
+                    Image(
+                        painter = painterResource(R.drawable.reward_wechat),
+                        contentDescription = "微信赞赏码，点击放大",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .size(112.dp)
+                            .clip(androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
+                            .clickable { zoomPkg = "wechat" }
+                    )
+                }
+            }
+            item {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text("支付宝收款码", fontSize = 10.sp)
+                    Image(
+                        painter = painterResource(R.drawable.reward_alipay),
+                        contentDescription = "支付宝收款码，点击放大",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .size(112.dp)
+                            .clickable { zoomPkg = "alipay" }
+                    )
+                }
+            }
+            item {
+                Chip(
+                    onClick = { screen = "about" },
+                    label = { Text("返回") },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+        // 点击码后全屏放大，再点任意处收起
+        if (zoomPkg != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(androidx.compose.ui.graphics.Color.Black)
+                    .clickable { zoomPkg = null },
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    painter = painterResource(
+                        if (zoomPkg == "wechat") R.drawable.reward_wechat else R.drawable.reward_alipay
+                    ),
+                    contentDescription = "赞赏码大图，点击收起",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
                 )
             }
         }
