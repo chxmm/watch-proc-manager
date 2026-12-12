@@ -13,7 +13,7 @@
 - **丝滑滑动返回** — 跟随手势的右滑返回动画，适配多机型
 - **赞赏作者** — 关于页内置微信 / 支付宝赞赏码，支持点击放大
 
-**下载安装**：[v2.5.0 APK 安装包](apk/watch-procmanager-v2.5.0.apk)（约 1 MB，点开后选「Raw / 下载」）
+**下载安装**：[v2.6.0 APK 安装包](apk/watch-procmanager-v2.6.0.apk)（约 1 MB，点开后选「Raw / 下载」）
 
 **适配机型**：三星 Galaxy Watch 4/5/6/7/Ultra、OPPO Watch 3/4 Pro、小米 Watch 5 / Watch 1（含国际版，S 系列不支持）
 **技术栈**：Kotlin · Wear Compose · Shizuku API · Gradle 8.7

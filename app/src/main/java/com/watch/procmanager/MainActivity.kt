@@ -993,7 +993,7 @@ class MainActivity : ComponentActivity() {
                 Chip(
                     onClick = { openFeedbackMail() },
                     label = { Text("发送反馈邮件") },
-                    secondaryLabel = { Text("xmm@fnnasnas.qzz.io", maxLines = 1) },
+                    secondaryLabel = { Text("xmm@chxmm.qzz.io", maxLines = 1) },
                     colors = ChipDefaults.secondaryChipColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -1143,14 +1143,14 @@ class MainActivity : ComponentActivity() {
     /** 打开系统邮件应用，收件人已填好；手表上没有邮件应用时给出提示 */
     private fun openFeedbackMail() {
         val intent = Intent(Intent.ACTION_SENDTO).apply {
-            data = Uri.parse("mailto:xmm@fnnasnas.qzz.io")
-            putExtra(Intent.EXTRA_EMAIL, arrayOf("xmm@fnnasnas.qzz.io"))
+            data = Uri.parse("mailto:xmm@chxmm.qzz.io")
+            putExtra(Intent.EXTRA_EMAIL, arrayOf("xmm@chxmm.qzz.io"))
             putExtra(Intent.EXTRA_SUBJECT, "手表进程管家反馈 (v${BuildConfig.VERSION_NAME})")
         }
         try {
             startActivity(intent)
         } catch (e: ActivityNotFoundException) {
-            toast("手表上未找到邮件应用\n也可在手机邮件中发送至 xmm@fnnasnas.qzz.io")
+            toast("手表上未找到邮件应用\n也可在手机邮件中发送至 xmm@chxmm.qzz.io")
         }
     }
 
