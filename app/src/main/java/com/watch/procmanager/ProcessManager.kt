@@ -89,10 +89,19 @@ object ProcessManager {
         tErr.start()
         tOut.join(15_000)
         tErr.join(15_000)
-        // 兜底：命令若挂起，限时 5 秒后强制销毁，避免无限阻塞
-        if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+        // 兜底：读取线程若仍存活，说明命令可能挂起，强制销毁避免无限阻塞。
+        // 不能用 process.waitFor(timeout, unit)：Shizuku 的 RemoteProcess 在进程
+        // 未退出时，其内部 exitValue() 抛 IllegalArgumentException: process hasn't
+        // exited（标准 waitFor 只捕获 IllegalThreadStateException），会直接冒出来
+        // 导致「查看进程」报读取失败。改用读取线程状态判断即可。
+        if (tOut.isAlive || tErr.isAlive) {
             process.destroyForcibly()
-            process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        // 无超时 waitFor 走阻塞等待，不触发上述异常；捕获异常兜底各 Shizuku 分支差异
+        try {
+            process.waitFor()
+        } catch (e: Exception) {
+            // 忽略：销毁竞态或定制 Shizuku 实现差异
         }
         return if (err.isBlank()) out.toString().trim()
         else (out.toString() + "\n[stderr]\n" + err.toString()).trim()
