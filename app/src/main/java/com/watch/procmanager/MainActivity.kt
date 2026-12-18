@@ -860,6 +860,7 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun AboutScreen() {
+        var showQqGroupQr by remember { mutableStateOf(false) }
         val st = rememberScalingLazyListState()
         SideEffect { currentScrollState = st }
         ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
@@ -998,6 +999,15 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+            item {
+                Chip(
+                    onClick = { showQqGroupQr = true },
+                    label = { Text("QQ 反馈群") },
+                    secondaryLabel = { Text("253638004 · 点按看群二维码", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
             // ---- 开发者信息（左：文字；右：QQ 头像） ----
             item {
                 Row(
@@ -1040,6 +1050,23 @@ class MainActivity : ComponentActivity() {
                     label = { Text("返回") },
                     colors = ChipDefaults.secondaryChipColors(),
                     modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+        // 点按「QQ 反馈群」后全屏放大群二维码，再点任意处收起
+        if (showQqGroupQr) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(androidx.compose.ui.graphics.Color.White)
+                    .clickable { showQqGroupQr = false },
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.qq_group_qr),
+                    contentDescription = "QQ 反馈群二维码，点击收起",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
                 )
             }
         }
