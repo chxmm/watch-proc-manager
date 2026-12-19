@@ -38,6 +38,23 @@ object ProcessManager {
     const val SCOPE_ALL = 1     // 全部应用
     const val SCOPE_SYSTEM = 2  // 仅系统应用
 
+    /**
+     * 是否为"无图标的系统服务进程"：包名查不到已安装应用信息（PackageManager 抛异常），
+     * 说明它不是普通 APK，而是系统原生服务/HAL 守护进程（如
+     * vendor.qti.hardware.*、android.hardware.audio.*）。这类进程只有进程名、没有图标，
+     * 是手表运行所必需的系统框架，不建议结束。
+     */
+    fun isIconlessSystemService(pm: PackageManager, name: String): Boolean {
+        val pkg = name.substringBefore(':')
+        return try {
+            pm.getApplicationInfo(pkg, 0)
+            false
+        } catch (e: Exception) {
+            // 查不到应用信息 = 不是已安装 APK = 原生系统服务
+            true
+        }
+    }
+
     // ---- 反射访问 Shizuku API 底层（requireService 为 protected、
     //      ShizukuRemoteProcess 构造器为包私有，均无法直接调用）----
     private val requireServiceMethod by lazy {
@@ -143,8 +160,13 @@ object ProcessManager {
      * 关键性能优化：以前每次各发一条命令（3 次 binder 往返，Whizuku 上每次 1~2 秒），
      * 合并成一条后总耗时约等于单次。
      * @param scope 进程范围：SCOPE_THIRD / SCOPE_ALL / SCOPE_SYSTEM
+     * @param showSysServices 是否显示"无图标的系统服务进程"，默认 false（隐藏）
      */
-    fun collectSnapshot(context: Context, scope: Int = SCOPE_THIRD): Snapshot {
+    fun collectSnapshot(
+        context: Context,
+        scope: Int = SCOPE_THIRD,
+        showSysServices: Boolean = false
+    ): Snapshot {
         val combined = runShell(
             "cat /proc/meminfo; echo __M__; pm list packages -3; echo __P__; ps -A -o PID,RSS,NAME"
         )
@@ -165,25 +187,31 @@ object ProcessManager {
         val rows = parsePs(psPart)
         val parsed = if (rows.isNotEmpty()) rows else parsePsDefault(runShell("ps -A"))
 
+        // 性能优化：只对实际在跑的几个包查询应用名
+        // （以前是 getInstalledPackages 全量拉取，手表上要 1~2 秒）
+        val pm = context.packageManager
+
         // 汇总：进程名 -> 包名（子进程形如 pkg:subproc）
         val agg = linkedMapOf<String, Pair<MutableList<Int>, Long>>()
         for ((pid, rss, name) in parsed) {
             val pkg = name.substringBefore(':')
+            if (pkg == context.packageName) continue // 排除自己
             val isThird = name in thirdParty || pkg in thirdParty
+            // 无图标的系统服务进程（vendor.qti.hardware.* / android.hardware.audio.* 等）：
+            // 默认隐藏；仅当开关打开且范围为"全部/仅系统"时显示；"第三方应用"范围下永远不显示。
+            if (!isThird && isIconlessSystemService(pm, name)) {
+                if (!showSysServices || scope == SCOPE_THIRD) continue
+            }
             when (scope) {
                 SCOPE_THIRD -> if (!isThird) continue
                 SCOPE_SYSTEM -> if (isThird) continue
             }
-            if (pkg == context.packageName) continue // 排除自己
             val entry: Pair<MutableList<Int>, Long> =
                 agg.getOrPut(pkg) { mutableListOf<Int>() to 0L }
             entry.first.add(pid)
             agg[pkg] = entry.first to (entry.second + rss)
         }
 
-        // 性能优化：只对实际在跑的几个包查询应用名
-        // （以前是 getInstalledPackages 全量拉取，手表上要 1~2 秒）
-        val pm = context.packageManager
         val processes = agg.entries
             .sortedByDescending { it.value.second }
             .map { (pkg, v) ->
@@ -365,8 +393,13 @@ object ProcessManager {
      * 若该手表没有输出分应用数据（很多 Wear OS 表拿不到），自动回退为
      * 基于 /proc 各进程 CPU 时间增量的估算模式（所有手表都可用）。
      * @param scope 展示范围（与首页进程范围联动）：SCOPE_THIRD / SCOPE_ALL / SCOPE_SYSTEM
+     * @param showSysServices 是否显示无图标系统服务进程，默认 false（隐藏）
      */
-    fun collectBattery(context: Context, scope: Int = SCOPE_THIRD): BatteryStatsInfo {
+    fun collectBattery(
+        context: Context,
+        scope: Int = SCOPE_THIRD,
+        showSysServices: Boolean = false
+    ): BatteryStatsInfo {
         val combined = runShell(
             "dumpsys battery; echo __B__; cat /proc/uptime; echo __U__; dumpsys batterystats"
         )
@@ -382,7 +415,7 @@ object ProcessManager {
         val pm = context.packageManager
         val drains = parsePowerUse(statsPart).mapNotNull { (uid, mah) ->
             val pkg = pm.getPackagesForUid(uid)?.firstOrNull() ?: return@mapNotNull null
-            if (!inScope(pm, pkg, scope)) return@mapNotNull null
+            if (!inScope(pm, pkg, scope, showSysServices)) return@mapNotNull null
             val label = try {
                 pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
             } catch (e: Exception) {
@@ -394,17 +427,30 @@ object ProcessManager {
         return if (drains.isNotEmpty()) {
             BatteryStatsInfo(level, uptime, drains, BATTERY_SOURCE_STATS)
         } else {
-            collectBatteryByCpu(context, level, uptime, scope)
+            collectBatteryByCpu(context, level, uptime, scope, showSysServices)
         }
     }
 
-    /** 应用是否属于指定展示范围（第三方 / 全部 / 系统） */
-    private fun inScope(pm: PackageManager, pkg: String, scope: Int): Boolean {
+    /**
+     * 应用是否属于指定展示范围（第三方 / 全部 / 系统）。
+     * 关键的 bug 修复点：查不到 ApplicationInfo 的原生系统服务不能再被当成"第三方"，
+     * 否则切到"第三方应用"范围时它们仍会全部显示（v2.8.0 遗留问题）。
+     */
+    private fun inScope(
+        pm: PackageManager,
+        pkg: String,
+        scope: Int,
+        showSysServices: Boolean
+    ): Boolean {
+        // 无图标系统服务：默认隐藏；仅开关打开且为"全部/仅系统"时显示，第三方范围永不显示
+        if (isIconlessSystemService(pm, pkg)) {
+            return showSysServices && scope != SCOPE_THIRD
+        }
         if (scope == SCOPE_ALL) return true
         val isThird = try {
             (pm.getApplicationInfo(pkg, 0).flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) == 0
         } catch (e: Exception) {
-            true // 查不到信息的应用按第三方处理（避免被整片隐藏）
+            false // 查不到信息的不算第三方（避免误显示为第三方应用）
         }
         return if (scope == SCOPE_THIRD) isThird else !isThird
     }
@@ -415,7 +461,13 @@ object ProcessManager {
      * 与上次快照求差得到各应用的 CPU 消耗增量，按 [CPU_MAH_PER_SECOND] 换算 mAh
      * 并累计保存（应用重启后依然保留，重置按钮清零）。
      */
-    private fun collectBatteryByCpu(context: Context, level: Int, uptime: Long, scope: Int): BatteryStatsInfo {
+    private fun collectBatteryByCpu(
+        context: Context,
+        level: Int,
+        uptime: Long,
+        scope: Int,
+        showSysServices: Boolean
+    ): BatteryStatsInfo {
         val prefs = context.getSharedPreferences("cpu_stats", Context.MODE_PRIVATE)
         val out = runShell("ps -A -o PID,TIME,NAME")
 
@@ -468,7 +520,7 @@ object ProcessManager {
 
         val drains = acc.entries
             .filter { it.value >= 0.05 }
-            .filter { inScope(context.packageManager, it.key, scope) }
+            .filter { inScope(context.packageManager, it.key, scope, showSysServices) }
             .sortedByDescending { it.value }
             .take(20)
             .map { (pkg, mah) ->

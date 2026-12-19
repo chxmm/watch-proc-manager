@@ -121,6 +121,8 @@ class MainActivity : ComponentActivity() {
     private var loadingBattery by mutableStateOf(false)
     // 耗电页是否按应用区分显示（关=只显示总体合计）
     private var batteryPerApp by mutableStateOf(true)
+    // 是否显示"无图标的系统服务进程"（默认关）：这类是手表运行必需的原生服务/HAL，不建议结束
+    private var showSysServices by mutableStateOf(false)
     // 被锁定的应用（一键清理时跳过），持久化在 SharedPreferences
     private var lockedApps by mutableStateOf<Set<String>>(emptySet())
 
@@ -642,6 +644,7 @@ class MainActivity : ComponentActivity() {
         vibStrength = prefs.getInt("vib_strength", 120)
         autoCheckUpdate = prefs.getBoolean("auto_check_update", true)
         batteryPerApp = prefs.getBoolean("battery_per_app", true)
+        showSysServices = prefs.getBoolean("show_sys_services", false)
         lockedApps = prefs.getString("locked_apps", "")!!
             .split(",").filter { it.isNotBlank() }.toSet()
 
@@ -751,7 +754,7 @@ class MainActivity : ComponentActivity() {
                     return@launch
                 }
                 // 单次 shell 命令取回内存 + 进程数据（v1.3 性能优化）
-                val snap = ProcessManager.collectSnapshot(applicationContext, procScope)
+                val snap = ProcessManager.collectSnapshot(applicationContext, procScope, showSysServices)
                 // 解析每个应用的真实图标（等比缩放 + 圆形裁剪，与启动器显示一致）
                 val iconMap = HashMap<String, Bitmap>()
                 for (p in snap.processes) {
@@ -922,7 +925,7 @@ class MainActivity : ComponentActivity() {
         scope.launch(Dispatchers.IO) {
             val b = try {
                 // 与首页进程范围联动：第三方 / 全部 / 系统
-                ProcessManager.collectBattery(applicationContext, procScope)
+                ProcessManager.collectBattery(applicationContext, procScope, showSysServices)
             } catch (e: Exception) {
                 null
             }
@@ -1589,6 +1592,33 @@ class MainActivity : ComponentActivity() {
             item {
                 Text(
                     "\"平滑惯性\"为逐帧缓动滚动，更丝滑；\n若觉得拖尾过长可切回\"跟手\"模式。",
+                    fontSize = 9.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // ---- 显示系统服务开关（默认关）：无图标的原生服务进程 ----
+            item {
+                Chip(
+                    onClick = {
+                        showSysServices = !showSysServices
+                        prefs.edit().putBoolean("show_sys_services", showSysServices).apply()
+                        // 开关变了，两处列表都按新设置重新加载
+                        battery = null
+                        if (processes.isNotEmpty() && !loading) loadProcesses(goList = false)
+                        toast(if (showSysServices) "已显示系统服务进程" else "已隐藏系统服务进程")
+                    },
+                    label = { Text(if (showSysServices) "系统服务：显示" else "系统服务：隐藏") },
+                    secondaryLabel = {
+                        Text("默认隐藏，开启后仅在全部/仅系统可见", maxLines = 1)
+                    },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Text(
+                    "只有名字、没有图标的是系统原生服务（如音频、显示、传感器等硬件抽象层），\n是手表运行必需的框架，不建议结束；仅在\"全部/仅系统\"范围内可显示。",
                     fontSize = 9.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth()
