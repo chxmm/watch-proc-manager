@@ -263,6 +263,8 @@ class MainActivity : ComponentActivity() {
     // 更新流程阶段：IDLE(不显示) → PROMPT(发现新版本) → DOWNLOADING(下载中) → DOWNLOADED(已下载待安装)
     private enum class UpdateStage { IDLE, PROMPT, DOWNLOADING, DOWNLOADED }
     private var updateStage by mutableStateOf(UpdateStage.IDLE)
+    // 进入更新页前的来源页，关闭更新页时返回这里
+    private var updateFromScreen = "home"
     // 下载进度：百分比 0..100、已下/总字节、速度(bytes/s)、预计剩余(秒)、线路名
     private var dlProgress by mutableStateOf(0f)
     private var dlBytes by mutableStateOf(0L)
@@ -336,7 +338,7 @@ class MainActivity : ComponentActivity() {
                 return@launch
             }
             if (found.versionCode > BuildConfig.VERSION_CODE &&
-                found.versionCode != skipVersionCode && !updatePromptedThisSession
+                found.versionCode != skipVersionCode && (manual || !updatePromptedThisSession)
             ) {
                 updatePromptedThisSession = true
                 updateInfo = found
@@ -347,9 +349,9 @@ class MainActivity : ComponentActivity() {
                     dlLine = prefs.getString("cached_apk_line", found.downloadLine) ?: found.downloadLine
                     dlTotal = cf.length()
                     dlBytes = cf.length()
-                    updateStage = UpdateStage.DOWNLOADED
+                    enterUpdatePage(UpdateStage.DOWNLOADED)
                 } else {
-                    updateStage = UpdateStage.PROMPT
+                    enterUpdatePage(UpdateStage.PROMPT)
                 }
             } else if (manual) {
                 toast("已是最新版本")
@@ -460,14 +462,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 进入更新页：记录来源页面，设为正式路由页（可侧滑返回） */
+    private fun enterUpdatePage(stage: UpdateStage) {
+        if (screen != "update") updateFromScreen = screen
+        updateStage = stage
+        screen = "update"
+    }
+
     private fun closeUpdateDialog() {
         updateStage = UpdateStage.IDLE
         updateInfo = null
+        screen = updateFromScreen
     }
 
-    /** 更新流程总入口：按阶段切换界面 */
+    /** 更新流程总入口：正式页面，按阶段切换内容；整体可表冠滚动 */
     @Composable
-    private fun UpdateDialog() {
+    private fun UpdateScreen() {
         when (updateStage) {
             UpdateStage.IDLE -> return
             UpdateStage.PROMPT -> UpdatePromptUi()
@@ -476,46 +486,49 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 阶段1：发现新版本（更新日志 + 4 个按钮） */
+    /** 阶段1：发现新版本——完整页面，表冠可上下滚，顶部返回 + 4 个按钮都能滑到 */
     @Composable
     private fun UpdatePromptUi() {
         val info = updateInfo ?: return
-        Box(
-            modifier = Modifier.fillMaxSize().background(Color(0xE60B0F12)).clickable { },
-            contentAlignment = Alignment.Center
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(
+            state = st,
+            modifier = Modifier.fillMaxSize().background(Color(0xFF0B0F12)),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            ScalingLazyColumn(
-                modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+            item { BackArrow(onBack = { closeUpdateDialog() }) }
+            item {
+                Text("发现新版本", fontSize = 14.sp, textAlign = TextAlign.Center)
+            }
+            item {
+                Text("v${info.versionName}（Build ${info.versionCode}）", fontSize = 11.sp, color = Color(0xFF9FB0BD), textAlign = TextAlign.Center)
+            }
+            item { Spacer(Modifier.size(4.dp)) }
+            if (info.changelog.isNotBlank()) {
                 item {
-                    Text("发现新版本 v${info.versionName}", fontSize = 14.sp, textAlign = TextAlign.Center)
+                    Text(info.changelog, fontSize = 10.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(horizontal = 12.dp))
                 }
-                if (info.changelog.isNotBlank()) {
-                    item {
-                        Text(info.changelog, fontSize = 10.sp, textAlign = TextAlign.Center)
-                    }
+            }
+            item { Spacer(Modifier.size(6.dp)) }
+            item {
+                Button(onClick = { startDownload(info) }, modifier = Modifier.fillMaxWidth(0.86f)) {
+                    Text("下载并安装")
                 }
-                item { Spacer(Modifier.size(6.dp)) }
-                item {
-                    Button(onClick = { startDownload(info) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("下载并安装")
-                    }
-                }
-                item { UpdateDlgBtn("稍后") { closeUpdateDialog() } }
-                item { UpdateDlgBtn("本次不更新") { skipVersionCode = info.versionCode; closeUpdateDialog() } }
-                item {
-                    UpdateDlgBtn("关闭自动更新") {
-                        autoCheckUpdate = false
-                        prefs.edit().putBoolean("auto_check_update", false).apply()
-                        closeUpdateDialog()
-                    }
+            }
+            item { UpdateDlgBtn("稍后") { closeUpdateDialog() } }
+            item { UpdateDlgBtn("本次不更新") { skipVersionCode = info.versionCode; closeUpdateDialog() } }
+            item {
+                UpdateDlgBtn("关闭自动更新") {
+                    autoCheckUpdate = false
+                    prefs.edit().putBoolean("auto_check_update", false).apply()
+                    closeUpdateDialog()
                 }
             }
         }
     }
 
-    /** 阶段2：下载中（环形 + 线性进度、速度、剩余、已下/总量、线路） */
+    /** 阶段2：下载中——完整页面，环形 + 线性进度、速度、剩余、已下/总量、线路 */
     @Composable
     private fun UpdateDownloadingUi() {
         val info = updateInfo
@@ -523,24 +536,28 @@ class MainActivity : ComponentActivity() {
             String.format("%.1f MB/s", dlSpeed / 1048576.0)
         else String.format("%d KB/s", dlSpeed / 1024)
         val remainTxt = if (dlRemain >= 60) "${dlRemain / 60}分${dlRemain % 60}秒" else "${dlRemain}秒"
-        Box(
-            modifier = Modifier.fillMaxSize().background(Color(0xFF000000)).clickable { },
-            contentAlignment = Alignment.Center
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(
+            state = st,
+            modifier = Modifier.fillMaxSize().background(Color(0xFF000000)),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            CircularProgressIndicator(
-                progress = (dlProgress / 100f).coerceIn(0f, 1f),
-                modifier = Modifier.fillMaxSize(),
-                strokeWidth = 5.dp
-            )
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("下载中 v${info?.versionName ?: ""}", fontSize = 12.sp, textAlign = TextAlign.Center)
-                Spacer(Modifier.size(3.dp))
-                Text("$speedTxt · 预计剩余 $remainTxt", fontSize = 9.sp, color = Color(0xFFAAAAAA))
-                Spacer(Modifier.size(3.dp))
-                Text("${formatSize(dlBytes)} / ${formatSize(dlTotal)}", fontSize = 12.sp, color = Color(0xFF4DA3FF))
-                Spacer(Modifier.size(2.dp))
-                Text("${dlProgress.toInt()}%", fontSize = 30.sp, color = Color(0xFF4DA3FF))
-                Spacer(Modifier.size(4.dp))
+            item { BackArrow(onBack = { closeUpdateDialog() }) }
+            item {
+                Box(Modifier.size(96.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        progress = (dlProgress / 100f).coerceIn(0f, 1f),
+                        modifier = Modifier.fillMaxSize(),
+                        strokeWidth = 5.dp
+                    )
+                    Text("${dlProgress.toInt()}%", fontSize = 18.sp, color = Color(0xFF4DA3FF), textAlign = TextAlign.Center)
+                }
+            }
+            item { Text("下载中 v${info?.versionName ?: ""}", fontSize = 12.sp, textAlign = TextAlign.Center) }
+            item { Text("$speedTxt · 预计剩余 $remainTxt", fontSize = 9.sp, color = Color(0xFFAAAAAA), textAlign = TextAlign.Center) }
+            item { Text("${formatSize(dlBytes)} / ${formatSize(dlTotal)}", fontSize = 11.sp, color = Color(0xFF4DA3FF), textAlign = TextAlign.Center) }
+            item {
                 Box(
                     Modifier.fillMaxWidth(0.8f).height(7.dp).clip(CircleShape).background(Color(0xFF343434))
                 ) {
@@ -549,35 +566,39 @@ class MainActivity : ComponentActivity() {
                             .height(7.dp).clip(CircleShape).background(Color.White)
                     )
                 }
-                Spacer(Modifier.size(6.dp))
-                Text("下载线路：$dlLine", fontSize = 9.sp, color = Color(0xFF888888))
             }
+            item { Text("下载线路：$dlLine", fontSize = 9.sp, color = Color(0xFF888888), textAlign = TextAlign.Center) }
+            item { Spacer(Modifier.size(4.dp)) }
+            item { UpdateDlgBtn("取消下载") { closeUpdateDialog() } }
         }
     }
 
-    /** 阶段3：下载完成（自绘安装图标，点按调起系统安装器） */
+    /** 阶段3：下载完成——完整页面，自绘安装图标，点按调起系统安装器 */
     @Composable
     private fun UpdateDownloadedUi() {
         val info = updateInfo ?: return
-        Box(
-            modifier = Modifier.fillMaxSize().background(Color(0xFF000000)).clickable { },
-            contentAlignment = Alignment.Center
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(
+            state = st,
+            modifier = Modifier.fillMaxSize().background(Color(0xFF000000)),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("v${info.versionName} 已下载完成", fontSize = 12.sp, textAlign = TextAlign.Center)
-                Spacer(Modifier.size(2.dp))
-                Text("点圆圈调起安装", fontSize = 9.sp, color = Color(0xFFAAAAAA))
-                Spacer(Modifier.size(10.dp))
+            item { BackArrow(onBack = { closeUpdateDialog() }) }
+            item { Text("v${info.versionName} 已下载完成", fontSize = 12.sp, textAlign = TextAlign.Center) }
+            item { Text("点圆圈调起安装", fontSize = 9.sp, color = Color(0xFFAAAAAA), textAlign = TextAlign.Center) }
+            item { Spacer(Modifier.size(8.dp)) }
+            item {
                 Image(
                     painter = painterResource(R.drawable.ic_install_apk),
                     contentDescription = "安装",
-                    modifier = Modifier.size(96.dp).clickable { installCachedApk() }
+                    modifier = Modifier.size(88.dp).clickable { installCachedApk() }
                 )
-                Spacer(Modifier.size(10.dp))
-                Text("在系统界面点「安装」确认", fontSize = 9.sp, color = Color(0xFFAAAAAA), textAlign = TextAlign.Center)
-                Spacer(Modifier.size(6.dp))
-                Text("稍后", fontSize = 10.sp, color = Color(0xFF4DA3FF), modifier = Modifier.clickable { closeUpdateDialog() })
             }
+            item { Spacer(Modifier.size(8.dp)) }
+            item { Text("在系统界面点「安装」确认", fontSize = 9.sp, color = Color(0xFFAAAAAA), textAlign = TextAlign.Center) }
+            item { Spacer(Modifier.size(6.dp)) }
+            item { UpdateDlgBtn("稍后") { closeUpdateDialog() } }
         }
     }
 
@@ -669,7 +690,6 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 App()
-                UpdateDialog()
             }
         }
     }
@@ -835,6 +855,7 @@ class MainActivity : ComponentActivity() {
     private fun App() {
         when (screen) {
             "guide" -> GuideScreen()
+            "update" -> SwipeBack({ closeUpdateDialog() }) { UpdateScreen() }
             "locked" -> SwipeBack({ screen = "about" }) { LockedAppsScreen() }
             "list" -> SwipeBack({ screen = "home" }) { ListScreen() }
             "confirm" -> SwipeBack({ screen = detailFrom }) { ConfirmScreen() }
