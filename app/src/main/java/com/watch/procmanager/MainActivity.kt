@@ -262,10 +262,10 @@ class MainActivity : ComponentActivity() {
     }
 
     // ---------- 自动检查更新 ----------
-    // 累计构建序号：从 v1.0 起按顺序累加的「第几个版本」（v3.3.0 = 第 38 个构建）。
+    // 累计构建序号：从 v1.0 起按顺序累加的「第几个版本」（v3.4.0 = 第 39 个构建）。
     // 与 versionCode 解耦：versionCode 为配合内测包测试更新曾人为跳号到 296/320，不代表真实迭代次数。
     // 以后正式发版时此值 +1。
-    private val buildSeq = 38
+    private val buildSeq = 39
     private var autoCheckUpdate by mutableStateOf(true)
     private var updateInfo by mutableStateOf<UpdateInfo?>(null)
     private var skipVersionCode by mutableStateOf(0)
@@ -556,7 +556,7 @@ class MainActivity : ComponentActivity() {
         screen = updateFromScreen
     }
 
-    /** 更新流程总入口：正式页面，按阶段切换内容；整体可表冠滚动 */
+    /** 更新流程总入口：发现新版本页可表冠滚动；下载中/下载完成两页单屏静态显示 */
     @Composable
     private fun UpdateScreen() {
         when (updateStage) {
@@ -609,7 +609,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 阶段2：下载中——照参考图：标题 → 速度·剩余 → 蓝色大字已下/总量 → 左百分比 → 横进度条 → 线路 */
+    /** 阶段2：下载中——单屏静态页（不滚动、无顶部返回）：标题 → 速度·剩余 → 蓝色大字已下/总量 → 左百分比 → 横进度条 → 线路 */
     @Composable
     private fun UpdateDownloadingUi() {
         val info = updateInfo
@@ -618,85 +618,75 @@ class MainActivity : ComponentActivity() {
         else String.format("%d KB/s", dlSpeed / 1024)
         val remainTxt = if (dlRemain >= 60) "${dlRemain / 60}分${dlRemain % 60}秒" else "${dlRemain}秒"
         val pct = (dlProgress / 100f).coerceIn(0f, 1f)
-        val st = rememberScalingLazyListState()
-        SideEffect { currentScrollState = st }
-        ScalingLazyColumn(
-            state = st,
+        // 单页显示完，不接表冠滚动
+        SideEffect { currentScrollState = null }
+        Column(
             modifier = Modifier.fillMaxSize().background(Color(0xFF0B0F12)),
-            horizontalAlignment = Alignment.CenterHorizontally
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
-            item { BackArrow(onBack = { closeUpdateDialog() }) }
-            item { Text("下载中 v${info?.versionName ?: ""}", fontSize = 15.sp, color = Color.White, textAlign = TextAlign.Center) }
-            item { Text("$speedTxt · 预计剩余 $remainTxt", fontSize = 11.sp, color = Color(0xFFC8D2DA), textAlign = TextAlign.Center) }
-            item { Spacer(Modifier.size(8.dp)) }
+            Text("下载中 v${info?.versionName ?: ""}", fontSize = 15.sp, color = Color.White, textAlign = TextAlign.Center)
+            Text("$speedTxt · 预计剩余 $remainTxt", fontSize = 11.sp, color = Color(0xFFC8D2DA), textAlign = TextAlign.Center)
+            Spacer(Modifier.size(8.dp))
             // 蓝色大字：下载的量 / 总安装包大小
-            item {
-                Text(
-                    "${mb(dlBytes)} / ${mb(dlTotal)} MB",
-                    fontSize = 22.sp, color = Color(0xFF4DA3FF), textAlign = TextAlign.Center
-                )
-            }
-            item { Spacer(Modifier.size(8.dp)) }
+            Text(
+                "${mb(dlBytes)} / ${mb(dlTotal)} MB",
+                fontSize = 22.sp, color = Color(0xFF4DA3FF), textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.size(8.dp))
             // 左侧百分比（0~100%）
-            item {
-                Text(
-                    "${dlProgress.toInt()}%", fontSize = 13.sp, color = Color(0xFF4DA3FF),
-                    textAlign = TextAlign.Start,
-                    modifier = Modifier.fillMaxWidth(0.78f)
-                )
-            }
+            Text(
+                "${dlProgress.toInt()}%", fontSize = 13.sp, color = Color(0xFF4DA3FF),
+                textAlign = TextAlign.Start,
+                modifier = Modifier.fillMaxWidth(0.78f)
+            )
             // 横向进度条：深色轨道 + 蓝色已完成 + 白色圆点滑块
-            item {
+            Box(
+                Modifier.fillMaxWidth(0.78f).height(10.dp),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(Color(0xFF263845)))
                 Box(
-                    Modifier.fillMaxWidth(0.78f).height(10.dp),
-                    contentAlignment = Alignment.CenterStart
+                    Modifier.fillMaxWidth(pct.coerceAtLeast(0.001f)).height(4.dp)
+                        .clip(CircleShape).background(Color(0xFF4DA3FF))
+                )
+                Box(
+                    Modifier.fillMaxWidth(pct.coerceAtLeast(0.001f)).height(10.dp),
+                    contentAlignment = Alignment.CenterEnd
                 ) {
-                    Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(Color(0xFF263845)))
-                    Box(
-                        Modifier.fillMaxWidth(pct.coerceAtLeast(0.001f)).height(4.dp)
-                            .clip(CircleShape).background(Color(0xFF4DA3FF))
-                    )
-                    Box(
-                        Modifier.fillMaxWidth(pct.coerceAtLeast(0.001f)).height(10.dp),
-                        contentAlignment = Alignment.CenterEnd
-                    ) {
-                        Box(Modifier.size(10.dp).clip(CircleShape).background(Color.White))
-                    }
+                    Box(Modifier.size(10.dp).clip(CircleShape).background(Color.White))
                 }
             }
-            item { Spacer(Modifier.size(8.dp)) }
-            item { Text("下载线路：$dlLine", fontSize = 11.sp, color = Color(0xFFC8D2DA), textAlign = TextAlign.Center) }
-            item { Spacer(Modifier.size(6.dp)) }
-            item { UpdateDlgBtn("取消下载") { closeUpdateDialog() } }
+            Spacer(Modifier.size(8.dp))
+            Text("下载线路：$dlLine", fontSize = 11.sp, color = Color(0xFFC8D2DA), textAlign = TextAlign.Center)
+            Spacer(Modifier.size(6.dp))
+            UpdateDlgBtn("取消下载") { closeUpdateDialog() }
         }
     }
 
-    /** 阶段3：下载完成——完整页面，自绘安装图标，点按调起系统安装器 */
+    /** 阶段3：下载完成——单屏静态页（不滚动、无顶部返回），点自绘图标调起系统安装器 */
     @Composable
     private fun UpdateDownloadedUi() {
         val info = updateInfo ?: return
-        val st = rememberScalingLazyListState()
-        SideEffect { currentScrollState = st }
-        ScalingLazyColumn(
-            state = st,
+        // 单页显示完，不接表冠滚动
+        SideEffect { currentScrollState = null }
+        Column(
             modifier = Modifier.fillMaxSize().background(Color(0xFF000000)),
-            horizontalAlignment = Alignment.CenterHorizontally
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
-            item { BackArrow(onBack = { closeUpdateDialog() }) }
-            item { Text("v${info.versionName} 已下载完成", fontSize = 12.sp, textAlign = TextAlign.Center) }
-            item { Text("点圆圈调起安装", fontSize = 9.sp, color = Color(0xFFAAAAAA), textAlign = TextAlign.Center) }
-            item { Spacer(Modifier.size(8.dp)) }
-            item {
-                Image(
-                    painter = painterResource(R.drawable.ic_install_apk),
-                    contentDescription = "安装",
-                    modifier = Modifier.size(88.dp).clickable { installCachedApk() }
-                )
-            }
-            item { Spacer(Modifier.size(8.dp)) }
-            item { Text("在系统界面点「安装」确认", fontSize = 9.sp, color = Color(0xFFAAAAAA), textAlign = TextAlign.Center) }
-            item { Spacer(Modifier.size(6.dp)) }
-            item { UpdateDlgBtn("稍后") { closeUpdateDialog() } }
+            Text("v${info.versionName} 已下载完成", fontSize = 12.sp, textAlign = TextAlign.Center)
+            Text("点圆圈调起安装", fontSize = 9.sp, color = Color(0xFFAAAAAA), textAlign = TextAlign.Center)
+            Spacer(Modifier.size(8.dp))
+            Image(
+                painter = painterResource(R.drawable.ic_install_apk),
+                contentDescription = "安装",
+                modifier = Modifier.size(88.dp).clickable { installCachedApk() }
+            )
+            Spacer(Modifier.size(8.dp))
+            Text("在系统界面点「安装」确认", fontSize = 9.sp, color = Color(0xFFAAAAAA), textAlign = TextAlign.Center)
+            Spacer(Modifier.size(6.dp))
+            UpdateDlgBtn("稍后") { closeUpdateDialog() }
         }
     }
 
