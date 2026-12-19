@@ -11,8 +11,11 @@
     <!-- 表冠转动时的触觉反馈（普通权限，静默授予） -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- 应用内检查更新：拉取 GitHub / 发布页的版本清单 -->
+    <!-- 应用内检查更新：拉取 GitHub / 发布页的版本清单，并下载 APK -->
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- 应用内下载完成后调起系统安装器 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="false"
@@ -39,5 +42,16 @@
             android:enabled="true"
             android:exported="true"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <!-- 应用内下载 APK 后调起系统安装器所需的 FileProvider -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

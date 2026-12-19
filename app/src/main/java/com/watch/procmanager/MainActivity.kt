@@ -91,6 +91,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.filter
@@ -257,9 +258,28 @@ class MainActivity : ComponentActivity() {
     private var skipVersionCode by mutableStateOf(0)
     private var updatePromptedThisSession by mutableStateOf(false)
 
+    // 更新流程阶段：IDLE(不显示) → PROMPT(发现新版本) → DOWNLOADING(下载中) → DOWNLOADED(已下载待安装)
+    private enum class UpdateStage { IDLE, PROMPT, DOWNLOADING, DOWNLOADED }
+    private var updateStage by mutableStateOf(UpdateStage.IDLE)
+    // 下载进度：百分比 0..100、已下/总字节、速度(bytes/s)、预计剩余(秒)、线路名
+    private var dlProgress by mutableStateOf(0f)
+    private var dlBytes by mutableStateOf(0L)
+    private var dlTotal by mutableStateOf(0L)
+    private var dlSpeed by mutableStateOf(0L)
+    private var dlRemain by mutableStateOf(0L)
+    private var dlLine by mutableStateOf("分享页")
+    private var downloadJob: Job? = null
+
+    // APK 缓存：固定文件名，记录版本号；关闭对话框不删，只在发现更高版本时覆盖
+    private fun cachedApkFile(): java.io.File = java.io.File(filesDir, "update/watch-procmanager.apk")
+    private fun formatSize(b: Long): String =
+        if (b >= 1024L * 1024) String.format("%.1f MB", b / 1048576.0)
+        else String.format("%.0f KB", b / 1024.0)
+
     private data class UpdateInfo(
         val versionName: String, val versionCode: Int,
-        val changelog: String, val pageUrl: String, val apkUrl: String
+        val changelog: String, val pageUrl: String, val apkUrl: String,
+        val downloadLine: String
     )
 
     // 更新源：发布页 version.json（主）+ GitHub raw version.json（备）
@@ -295,12 +315,14 @@ class MainActivity : ComponentActivity() {
                     if (code <= 0) continue
                     val base = u.substringBeforeLast("/") + "/"
                     val apk = j.optString("apkUrl", "")
+                    val isShare = u.contains("app.workbuddy.host")
                     info = UpdateInfo(
                         j.optString("versionName", ""), code,
                         j.optString("changelog", ""),
-                        if (u.contains("app.workbuddy.host")) updatePageUrl
+                        if (isShare) updatePageUrl
                         else "https://github.com/chxmm/watch-proc-manager",
-                        if (apk.startsWith("http")) apk else base + apk
+                        if (apk.startsWith("http")) apk else base + apk,
+                        if (isShare) "分享页" else "GitHub"
                     )
                     break
                 } catch (_: Throwable) {
@@ -316,65 +338,243 @@ class MainActivity : ComponentActivity() {
             ) {
                 updatePromptedThisSession = true
                 updateInfo = found
+                // 若本地已有该版本完整缓存（之前下过但没装），直接进入安装页，无需重新下载
+                val cachedCode = prefs.getInt("cached_apk_code", 0)
+                val cf = cachedApkFile()
+                if (cachedCode == found.versionCode && cf.exists() && cf.length() > 100_000L) {
+                    dlLine = prefs.getString("cached_apk_line", found.downloadLine) ?: found.downloadLine
+                    dlTotal = cf.length()
+                    dlBytes = cf.length()
+                    updateStage = UpdateStage.DOWNLOADED
+                } else {
+                    updateStage = UpdateStage.PROMPT
+                }
             } else if (manual) {
                 toast("已是最新版本")
             }
         }
     }
 
-    /** 更新对话框：上部应用介绍 + 下部 4 个按钮 */
+    /** 应用内下载 APK：边下边写缓存文件并回调进度 */
+    private fun startDownload(info: UpdateInfo) {
+        downloadJob?.cancel()
+        downloadJob = scope.launch {
+            updateStage = UpdateStage.DOWNLOADING
+            dlProgress = 0f; dlBytes = 0L; dlTotal = 0L; dlSpeed = 0L; dlRemain = 0L
+            dlLine = info.downloadLine
+            var ok = false
+            withContext(Dispatchers.IO) {
+                var conn: java.net.HttpURLConnection? = null
+                try {
+                    conn = java.net.URL(info.apkUrl).openConnection() as java.net.HttpURLConnection
+                    conn.connectTimeout = 10_000
+                    conn.readTimeout = 15_000
+                    conn.instanceFollowRedirects = true
+                    if (conn.responseCode != 200) throw java.io.IOException("HTTP ${conn.responseCode}")
+                    val total = conn.contentLength.toLong()
+                    val cf = cachedApkFile()
+                    cf.parentFile?.mkdirs()
+                    if (cf.exists()) cf.delete()
+                    val buf = ByteArray(16 * 1024)
+                    var written = 0L
+                    var lastT = SystemClock.elapsedRealtime()
+                    var lastB = 0L
+                    conn.inputStream.use { input ->
+                        java.io.BufferedOutputStream(java.io.FileOutputStream(cf)).use { out ->
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                written += n
+                                val now = SystemClock.elapsedRealtime()
+                                if (now - lastT >= 200L) {
+                                    val speed = (written - lastB) * 1000L / (now - lastT).coerceAtLeast(1L)
+                                    val pct = if (total > 0) (written * 100f / total) else 0f
+                                    val remain = if (speed > 0 && total > written) (total - written) / speed else 0L
+                                    withContext(Dispatchers.Main) {
+                                        dlBytes = written; dlTotal = total
+                                        dlSpeed = speed; dlRemain = remain
+                                        dlProgress = pct.coerceIn(0f, 100f)
+                                    }
+                                    lastT = now; lastB = written
+                                }
+                            }
+                        }
+                    }
+                    // 下载校验：总量已知时要求基本完整；至少要有合理大小
+                    ok = written > 100_000L && (total <= 0L || written >= total * 0.98)
+                    withContext(Dispatchers.Main) {
+                        dlBytes = written; if (total > 0) dlTotal = total
+                        dlProgress = 100f; dlSpeed = 0L; dlRemain = 0L
+                    }
+                    if (ok) {
+                        prefs.edit()
+                            .putInt("cached_apk_code", info.versionCode)
+                            .putString("cached_apk_line", info.downloadLine)
+                            .putLong("cached_apk_size", written)
+                            .apply()
+                    } else if (cf.exists()) {
+                        cf.delete()
+                    }
+                } catch (_: Throwable) {
+                    try { cachedApkFile().delete() } catch (_: Throwable) {}
+                    ok = false
+                } finally {
+                    try { conn?.disconnect() } catch (_: Throwable) {}
+                }
+            }
+            if (!isActive) return@launch
+            if (ok) updateStage = UpdateStage.DOWNLOADED
+            else { toast("下载失败，请稍后重试"); updateStage = UpdateStage.PROMPT }
+        }
+    }
+
+    /** 调起系统安装器安装已缓存的 APK */
+    private fun installCachedApk() {
+        val cf = cachedApkFile()
+        if (!cf.exists() || cf.length() < 100_000L) { toast("安装包不存在，请重新下载"); return }
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                this, "$packageName.fileprovider", cf
+            )
+            val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+                data = uri
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            try {
+                val uri = androidx.core.content.FileProvider.getUriForFile(
+                    this, "$packageName.fileprovider", cf
+                )
+                startActivity(Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                })
+            } catch (_: Throwable) {
+                toast("无法调起安装，请用系统文件管理器安装")
+            }
+        }
+    }
+
+    private fun closeUpdateDialog() {
+        updateStage = UpdateStage.IDLE
+        updateInfo = null
+    }
+
+    /** 更新流程总入口：按阶段切换界面 */
     @Composable
     private fun UpdateDialog() {
+        when (updateStage) {
+            UpdateStage.IDLE -> return
+            UpdateStage.PROMPT -> UpdatePromptUi()
+            UpdateStage.DOWNLOADING -> UpdateDownloadingUi()
+            UpdateStage.DOWNLOADED -> UpdateDownloadedUi()
+        }
+    }
+
+    /** 阶段1：发现新版本（更新日志 + 4 个按钮） */
+    @Composable
+    private fun UpdatePromptUi() {
         val info = updateInfo ?: return
         Box(
-            modifier = Modifier.fillMaxSize().background(Color(0xE6101418)).clickable { },
+            modifier = Modifier.fillMaxSize().background(Color(0xE60B0F12)).clickable { },
             contentAlignment = Alignment.Center
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xFF1B2833))
-                    .padding(12.dp),
+            ScalingLazyColumn(
+                modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("发现新版本", fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
-                Text(
-                    "v${info.versionName}（Build ${info.versionCode}）",
-                    fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(Modifier.size(6.dp))
-                Text(
-                    "手表进程管家 · 通过 Shizuku / Whizuku 管理 Wear OS 手表后台进程，支持进程查看、一键清理、应用锁与耗电统计",
-                    fontSize = 9.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
-                )
+                item {
+                    Text("发现新版本 v${info.versionName}", fontSize = 14.sp, textAlign = TextAlign.Center)
+                }
                 if (info.changelog.isNotBlank()) {
-                    Spacer(Modifier.size(4.dp))
-                    Text(
-                        info.changelog, fontSize = 9.sp,
-                        textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
+                    item {
+                        Text(info.changelog, fontSize = 10.sp, textAlign = TextAlign.Center)
+                    }
+                }
+                item { Spacer(Modifier.size(6.dp)) }
+                item {
+                    Button(onClick = { startDownload(info) }, modifier = Modifier.fillMaxWidth()) {
+                        Text("下载并安装")
+                    }
+                }
+                item { UpdateDlgBtn("稍后") { closeUpdateDialog() } }
+                item { UpdateDlgBtn("本次不更新") { skipVersionCode = info.versionCode; closeUpdateDialog() } }
+                item {
+                    UpdateDlgBtn("关闭自动更新") {
+                        autoCheckUpdate = false
+                        prefs.edit().putBoolean("auto_check_update", false).apply()
+                        closeUpdateDialog()
+                    }
+                }
+            }
+        }
+    }
+
+    /** 阶段2：下载中（环形 + 线性进度、速度、剩余、已下/总量、线路） */
+    @Composable
+    private fun UpdateDownloadingUi() {
+        val info = updateInfo
+        val speedTxt = if (dlSpeed >= 1024L * 1024)
+            String.format("%.1f MB/s", dlSpeed / 1048576.0)
+        else String.format("%d KB/s", dlSpeed / 1024)
+        val remainTxt = if (dlRemain >= 60) "${dlRemain / 60}分${dlRemain % 60}秒" else "${dlRemain}秒"
+        Box(
+            modifier = Modifier.fillMaxSize().background(Color(0xFF000000)).clickable { },
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator(
+                progress = (dlProgress / 100f).coerceIn(0f, 1f),
+                modifier = Modifier.fillMaxSize(),
+                strokeWidth = 5.dp
+            )
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("下载中 v${info?.versionName ?: ""}", fontSize = 12.sp, textAlign = TextAlign.Center)
+                Spacer(Modifier.size(3.dp))
+                Text("$speedTxt · 预计剩余 $remainTxt", fontSize = 9.sp, color = Color(0xFFAAAAAA))
+                Spacer(Modifier.size(3.dp))
+                Text("${formatSize(dlBytes)} / ${formatSize(dlTotal)}", fontSize = 12.sp, color = Color(0xFF4DA3FF))
+                Spacer(Modifier.size(2.dp))
+                Text("${dlProgress.toInt()}%", fontSize = 30.sp, color = Color(0xFF4DA3FF))
+                Spacer(Modifier.size(4.dp))
+                Box(
+                    Modifier.fillMaxWidth(0.8f).height(7.dp).clip(CircleShape).background(Color(0xFF343434))
+                ) {
+                    Box(
+                        Modifier.fillMaxWidth((dlProgress / 100f).coerceIn(0.001f, 1f))
+                            .height(7.dp).clip(CircleShape).background(Color.White)
                     )
                 }
-                Spacer(Modifier.size(8.dp))
-                UpdateDlgBtn("立即更新") {
-                    try {
-                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.apkUrl)))
-                    } catch (_: Throwable) {
-                        toast("无法打开下载链接")
-                    }
-                    updateInfo = null
-                }
-                UpdateDlgBtn("稍后") { updateInfo = null }
-                UpdateDlgBtn("本次不更新") {
-                    skipVersionCode = info.versionCode
-                    updateInfo = null
-                }
-                UpdateDlgBtn("关闭自动更新") {
-                    autoCheckUpdate = false
-                    prefs.edit().putBoolean("auto_check_update", false).apply()
-                    updateInfo = null
-                }
+                Spacer(Modifier.size(6.dp))
+                Text("下载线路：$dlLine", fontSize = 9.sp, color = Color(0xFF888888))
+            }
+        }
+    }
+
+    /** 阶段3：下载完成（自绘安装图标，点按调起系统安装器） */
+    @Composable
+    private fun UpdateDownloadedUi() {
+        val info = updateInfo ?: return
+        Box(
+            modifier = Modifier.fillMaxSize().background(Color(0xFF000000)).clickable { },
+            contentAlignment = Alignment.Center
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("v${info.versionName} 已下载完成", fontSize = 12.sp, textAlign = TextAlign.Center)
+                Spacer(Modifier.size(2.dp))
+                Text("点圆圈调起安装", fontSize = 9.sp, color = Color(0xFFAAAAAA))
+                Spacer(Modifier.size(10.dp))
+                Image(
+                    painter = painterResource(R.drawable.ic_install_apk),
+                    contentDescription = "安装",
+                    modifier = Modifier.size(96.dp).clickable { installCachedApk() }
+                )
+                Spacer(Modifier.size(10.dp))
+                Text("在系统界面点「安装」确认", fontSize = 9.sp, color = Color(0xFFAAAAAA), textAlign = TextAlign.Center)
+                Spacer(Modifier.size(6.dp))
+                Text("稍后", fontSize = 10.sp, color = Color(0xFF4DA3FF), modifier = Modifier.clickable { closeUpdateDialog() })
             }
         }
     }
