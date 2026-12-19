@@ -17,8 +17,8 @@ android {
         // Shizuku 本身支持 Android 6+，用电脑 adb 启动即可
         minSdk = 28
         targetSdk = 34
-        versionCode = 320
-        versionName = "3.2.0"
+        versionCode = 321
+        versionName = "3.3.0"
     }
 
     buildTypes {

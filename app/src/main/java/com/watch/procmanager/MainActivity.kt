@@ -25,6 +25,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.scrollBy
@@ -69,6 +70,9 @@ import androidx.compose.ui.platform.AndroidUiDispatcher
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Dp
@@ -91,12 +95,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 
 class MainActivity : ComponentActivity() {
@@ -255,6 +262,10 @@ class MainActivity : ComponentActivity() {
     }
 
     // ---------- 自动检查更新 ----------
+    // 累计构建序号：从 v1.0 起按顺序累加的「第几个版本」（v3.3.0 = 第 38 个构建）。
+    // 与 versionCode 解耦：versionCode 为配合内测包测试更新曾人为跳号到 296/320，不代表真实迭代次数。
+    // 以后正式发版时此值 +1。
+    private val buildSeq = 38
     private var autoCheckUpdate by mutableStateOf(true)
     private var updateInfo by mutableStateOf<UpdateInfo?>(null)
     private var skipVersionCode by mutableStateOf(0)
@@ -276,9 +287,7 @@ class MainActivity : ComponentActivity() {
 
     // APK 缓存：固定文件名，记录版本号；关闭对话框不删，只在发现更高版本时覆盖
     private fun cachedApkFile(): java.io.File = java.io.File(filesDir, "update/watch-procmanager.apk")
-    private fun formatSize(b: Long): String =
-        if (b >= 1024L * 1024) String.format("%.1f MB", b / 1048576.0)
-        else String.format("%.0f KB", b / 1024.0)
+    private fun mb(b: Long): String = String.format("%.1f", b / 1048576.0)
 
     private data class UpdateInfo(
         val versionName: String, val versionCode: Int,
@@ -292,11 +301,19 @@ class MainActivity : ComponentActivity() {
         "https://raw.githubusercontent.com/chxmm/watch-proc-manager/main/version.json"
     )
     private val updatePageUrl = "https://a56551f245e5c23bc.app.workbuddy.host/?sharecode=7EMBNV25LF"
+    // 发布页所有资源都必须带 sharecode，否则返回 403 HTML（这就是之前每次下载失败的根因）
+    private val shareCode = "?sharecode=7EMBNV25LF"
+    private val shareHost = "https://a56551f245e5c23bc.app.workbuddy.host/"
+    private val githubApkBase = "https://raw.githubusercontent.com/chxmm/watch-proc-manager/main/apk/"
+
+    // 双源测速：更新弹窗出现后立刻并发测两个安装包地址的首字节延时，取最低的一条下载
+    private var probeJob: Job? = null
+    @Volatile private var probeResult: Pair<String, String>? = null // (apkUrl, 线路名)
 
     private fun fetchUpdateText(url: String): String {
         val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-        c.connectTimeout = 6000
-        c.readTimeout = 6000
+        c.connectTimeout = 2500
+        c.readTimeout = 2500
         c.requestMethod = "GET"
         try {
             if (c.responseCode != 200) return ""
@@ -306,33 +323,82 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 解析单个 version.json；发布页拼出的 APK 地址补上 sharecode */
+    private fun parseUpdateInfo(u: String): UpdateInfo? {
+        val text = fetchUpdateText(u)
+        if (text.isBlank()) return null
+        val j = org.json.JSONObject(text)
+        val code = j.optInt("versionCode", 0)
+        if (code <= 0) return null
+        val base = u.substringBeforeLast("/") + "/"
+        val apk = j.optString("apkUrl", "")
+        val isShare = u.contains("app.workbuddy.host")
+        var apkUrl = if (apk.startsWith("http")) apk else base + apk
+        if (isShare && !apkUrl.contains("sharecode=")) {
+            apkUrl += if (apkUrl.contains("?")) "&$shareCode" else shareCode
+        }
+        return UpdateInfo(
+            j.optString("versionName", ""), code,
+            j.optString("changelog", ""),
+            if (isShare) updatePageUrl else "https://github.com/chxmm/watch-proc-manager",
+            apkUrl,
+            if (isShare) "分享页" else "GitHub"
+        )
+    }
+
+    /** 两个候选安装包地址：发布页（分享页）/ GitHub raw，线路名用于进度页显示 */
+    private fun apkCandidates(info: UpdateInfo): List<Pair<String, String>> {
+        val f = "watch-procmanager-v${info.versionName}.apk"
+        return listOf(shareHost + f + shareCode to "分享页", githubApkBase + f to "GitHub")
+    }
+
+    /** 并发测速：只连到首字节（Range 1 字节），比的是建立连接+首响应的延时 */
+    private suspend fun probeFastest(cands: List<Pair<String, String>>): Pair<String, String>? =
+        withContext(Dispatchers.IO) {
+            cands.map { (url, line) ->
+                async {
+                    val t0 = SystemClock.elapsedRealtime()
+                    try {
+                        val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                        c.connectTimeout = 2500
+                        c.readTimeout = 2500
+                        c.requestMethod = "GET"
+                        c.setRequestProperty("Range", "bytes=0-0")
+                        c.instanceFollowRedirects = true
+                        val code = c.responseCode
+                        val dt = SystemClock.elapsedRealtime() - t0
+                        c.disconnect()
+                        if (code == 200 || code == 206) Triple(url, line, dt) else null
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
+            }.awaitAll().filterNotNull().minByOrNull { it.third }?.let { it.first to it.second }
+        }
+
+    /** 弹窗一出现就开始测速，用户点「下载」时通常结果已就绪 */
+    private fun startProbe(info: UpdateInfo) {
+        probeJob?.cancel()
+        probeResult = null
+        probeJob = scope.launch {
+            probeFastest(apkCandidates(info))?.let { probeResult = it }
+        }
+    }
+
     /** manual=true 为用户点「检查更新」，无论有无更新都给反馈 */
     private fun checkUpdate(manual: Boolean) {
         scope.launch {
-            var info: UpdateInfo? = null
-            for (u in updateSources) {
-                try {
-                    val text = withContext(Dispatchers.IO) { fetchUpdateText(u) }
-                    if (text.isBlank()) continue
-                    val j = org.json.JSONObject(text)
-                    val code = j.optInt("versionCode", 0)
-                    if (code <= 0) continue
-                    val base = u.substringBeforeLast("/") + "/"
-                    val apk = j.optString("apkUrl", "")
-                    val isShare = u.contains("app.workbuddy.host")
-                    info = UpdateInfo(
-                        j.optString("versionName", ""), code,
-                        j.optString("changelog", ""),
-                        if (isShare) updatePageUrl
-                        else "https://github.com/chxmm/watch-proc-manager",
-                        if (apk.startsWith("http")) apk else base + apk,
-                        if (isShare) "分享页" else "GitHub"
-                    )
-                    break
-                } catch (_: Throwable) {
+            // 两个 version.json 并发请求，谁先拿到有效结果就立刻用、并取消其余；
+            // 不再 awaitAll 等最慢的那个源（原来打开应用要等 5~6 秒才弹）。
+            val ch = Channel<UpdateInfo>(1)
+            val jobs = updateSources.map { u ->
+                launch(Dispatchers.IO) {
+                    try { parseUpdateInfo(u)?.let { ch.trySend(it) } } catch (_: Throwable) {}
                 }
             }
-            val found = info
+            val found = withTimeoutOrNull(2500) { ch.receive() }
+            jobs.forEach { it.cancel() }
+            ch.close()
             if (found == null) {
                 if (manual) toast("检查更新失败，请稍后再试")
                 return@launch
@@ -359,72 +425,85 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 应用内下载 APK：边下边写缓存文件并回调进度 */
+    /** 应用内下载 APK：用测速选出的最快线路，失败自动切另一条；边下边写缓存并回调进度 */
     private fun startDownload(info: UpdateInfo) {
         downloadJob?.cancel()
         downloadJob = scope.launch {
             updateStage = UpdateStage.DOWNLOADING
             dlProgress = 0f; dlBytes = 0L; dlTotal = 0L; dlSpeed = 0L; dlRemain = 0L
-            dlLine = info.downloadLine
+            // 弹窗阶段已开始测速，这里等结果（最多 3s）；超时/失败则按默认顺序（分享页优先）
+            val picked = withTimeoutOrNull(3000) { probeJob?.join(); probeResult }
+            val cands = apkCandidates(info)
+            val ordered = if (picked != null) listOf(picked) + cands.filter { it.first != picked.first } else cands
+            dlLine = ordered.first().second
             var ok = false
             withContext(Dispatchers.IO) {
-                var conn: java.net.HttpURLConnection? = null
-                try {
-                    conn = java.net.URL(info.apkUrl).openConnection() as java.net.HttpURLConnection
-                    conn.connectTimeout = 10_000
-                    conn.readTimeout = 15_000
-                    conn.instanceFollowRedirects = true
-                    if (conn.responseCode != 200) throw java.io.IOException("HTTP ${conn.responseCode}")
-                    val total = conn.contentLength.toLong()
-                    val cf = cachedApkFile()
-                    cf.parentFile?.mkdirs()
-                    if (cf.exists()) cf.delete()
-                    val buf = ByteArray(16 * 1024)
-                    var written = 0L
-                    var lastT = SystemClock.elapsedRealtime()
-                    var lastB = 0L
-                    conn.inputStream.use { input ->
-                        java.io.BufferedOutputStream(java.io.FileOutputStream(cf)).use { out ->
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                out.write(buf, 0, n)
-                                written += n
-                                val now = SystemClock.elapsedRealtime()
-                                if (now - lastT >= 200L) {
-                                    val speed = (written - lastB) * 1000L / (now - lastT).coerceAtLeast(1L)
-                                    val pct = if (total > 0) (written * 100f / total) else 0f
-                                    val remain = if (speed > 0 && total > written) (total - written) / speed else 0L
-                                    withContext(Dispatchers.Main) {
-                                        dlBytes = written; dlTotal = total
-                                        dlSpeed = speed; dlRemain = remain
-                                        dlProgress = pct.coerceIn(0f, 100f)
+                for ((apkUrl, lineName) in ordered) {
+                    withContext(Dispatchers.Main) {
+                        dlLine = lineName
+                        dlProgress = 0f; dlBytes = 0L; dlTotal = 0L; dlSpeed = 0L; dlRemain = 0L
+                    }
+                    var conn: java.net.HttpURLConnection? = null
+                    try {
+                        conn = java.net.URL(apkUrl).openConnection() as java.net.HttpURLConnection
+                        conn.connectTimeout = 6000
+                        conn.readTimeout = 10_000
+                        conn.instanceFollowRedirects = true
+                        if (conn.responseCode != 200) throw java.io.IOException("HTTP ${conn.responseCode}")
+                        val total = conn.contentLength.toLong()
+                        val cf = cachedApkFile()
+                        cf.parentFile?.mkdirs()
+                        if (cf.exists()) cf.delete()
+                        val buf = ByteArray(16 * 1024)
+                        var written = 0L
+                        var lastT = SystemClock.elapsedRealtime()
+                        var lastB = 0L
+                        conn.inputStream.use { input ->
+                            java.io.BufferedOutputStream(java.io.FileOutputStream(cf)).use { out ->
+                                while (true) {
+                                    if (!isActive) throw kotlinx.coroutines.CancellationException()
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    out.write(buf, 0, n)
+                                    written += n
+                                    val now = SystemClock.elapsedRealtime()
+                                    if (now - lastT >= 200L) {
+                                        val speed = (written - lastB) * 1000L / (now - lastT).coerceAtLeast(1L)
+                                        val pct = if (total > 0) (written * 100f / total) else 0f
+                                        val remain = if (speed > 0 && total > written) (total - written) / speed else 0L
+                                        withContext(Dispatchers.Main) {
+                                            dlBytes = written; dlTotal = total
+                                            dlSpeed = speed; dlRemain = remain
+                                            dlProgress = pct.coerceIn(0f, 100f)
+                                        }
+                                        lastT = now; lastB = written
                                     }
-                                    lastT = now; lastB = written
                                 }
                             }
                         }
+                        ok = written > 100_000L && (total <= 0L || written >= total * 0.98)
+                        withContext(Dispatchers.Main) {
+                            dlBytes = written; if (total > 0) dlTotal = total
+                            dlProgress = 100f; dlSpeed = 0L; dlRemain = 0L
+                        }
+                        if (ok) {
+                            prefs.edit()
+                                .putInt("cached_apk_code", info.versionCode)
+                                .putString("cached_apk_line", lineName)
+                                .putLong("cached_apk_size", written)
+                                .apply()
+                            break
+                        } else if (cf.exists()) {
+                            cf.delete()
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        try { cachedApkFile().delete() } catch (_: Throwable) {}
+                        ok = false
+                    } finally {
+                        try { conn?.disconnect() } catch (_: Throwable) {}
                     }
-                    // 下载校验：总量已知时要求基本完整；至少要有合理大小
-                    ok = written > 100_000L && (total <= 0L || written >= total * 0.98)
-                    withContext(Dispatchers.Main) {
-                        dlBytes = written; if (total > 0) dlTotal = total
-                        dlProgress = 100f; dlSpeed = 0L; dlRemain = 0L
-                    }
-                    if (ok) {
-                        prefs.edit()
-                            .putInt("cached_apk_code", info.versionCode)
-                            .putString("cached_apk_line", info.downloadLine)
-                            .putLong("cached_apk_size", written)
-                            .apply()
-                    } else if (cf.exists()) {
-                        cf.delete()
-                    }
-                } catch (_: Throwable) {
-                    try { cachedApkFile().delete() } catch (_: Throwable) {}
-                    ok = false
-                } finally {
-                    try { conn?.disconnect() } catch (_: Throwable) {}
                 }
             }
             if (!isActive) return@launch
@@ -467,6 +546,8 @@ class MainActivity : ComponentActivity() {
         if (screen != "update") updateFromScreen = screen
         updateStage = stage
         screen = "update"
+        // 发现新版本的弹窗一出现，立刻并发测两个安装包地址的延时
+        if (stage == UpdateStage.PROMPT) updateInfo?.let { startProbe(it) }
     }
 
     private fun closeUpdateDialog() {
@@ -502,7 +583,7 @@ class MainActivity : ComponentActivity() {
                 Text("发现新版本", fontSize = 14.sp, textAlign = TextAlign.Center)
             }
             item {
-                Text("v${info.versionName}（Build ${info.versionCode}）", fontSize = 11.sp, color = Color(0xFF9FB0BD), textAlign = TextAlign.Center)
+                Text("v${info.versionName}（Build $buildSeq）", fontSize = 11.sp, color = Color(0xFF9FB0BD), textAlign = TextAlign.Center)
             }
             item { Spacer(Modifier.size(4.dp)) }
             if (info.changelog.isNotBlank()) {
@@ -528,7 +609,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 阶段2：下载中——完整页面，环形 + 线性进度、速度、剩余、已下/总量、线路 */
+    /** 阶段2：下载中——照参考图：标题 → 速度·剩余 → 蓝色大字已下/总量 → 左百分比 → 横进度条 → 线路 */
     @Composable
     private fun UpdateDownloadingUi() {
         val info = updateInfo
@@ -536,39 +617,56 @@ class MainActivity : ComponentActivity() {
             String.format("%.1f MB/s", dlSpeed / 1048576.0)
         else String.format("%d KB/s", dlSpeed / 1024)
         val remainTxt = if (dlRemain >= 60) "${dlRemain / 60}分${dlRemain % 60}秒" else "${dlRemain}秒"
+        val pct = (dlProgress / 100f).coerceIn(0f, 1f)
         val st = rememberScalingLazyListState()
         SideEffect { currentScrollState = st }
         ScalingLazyColumn(
             state = st,
-            modifier = Modifier.fillMaxSize().background(Color(0xFF000000)),
+            modifier = Modifier.fillMaxSize().background(Color(0xFF0B0F12)),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             item { BackArrow(onBack = { closeUpdateDialog() }) }
+            item { Text("下载中 v${info?.versionName ?: ""}", fontSize = 15.sp, color = Color.White, textAlign = TextAlign.Center) }
+            item { Text("$speedTxt · 预计剩余 $remainTxt", fontSize = 11.sp, color = Color(0xFFC8D2DA), textAlign = TextAlign.Center) }
+            item { Spacer(Modifier.size(8.dp)) }
+            // 蓝色大字：下载的量 / 总安装包大小
             item {
-                Box(Modifier.size(96.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(
-                        progress = (dlProgress / 100f).coerceIn(0f, 1f),
-                        modifier = Modifier.fillMaxSize(),
-                        strokeWidth = 5.dp
-                    )
-                    Text("${dlProgress.toInt()}%", fontSize = 18.sp, color = Color(0xFF4DA3FF), textAlign = TextAlign.Center)
-                }
+                Text(
+                    "${mb(dlBytes)} / ${mb(dlTotal)} MB",
+                    fontSize = 22.sp, color = Color(0xFF4DA3FF), textAlign = TextAlign.Center
+                )
             }
-            item { Text("下载中 v${info?.versionName ?: ""}", fontSize = 12.sp, textAlign = TextAlign.Center) }
-            item { Text("$speedTxt · 预计剩余 $remainTxt", fontSize = 9.sp, color = Color(0xFFAAAAAA), textAlign = TextAlign.Center) }
-            item { Text("${formatSize(dlBytes)} / ${formatSize(dlTotal)}", fontSize = 11.sp, color = Color(0xFF4DA3FF), textAlign = TextAlign.Center) }
+            item { Spacer(Modifier.size(8.dp)) }
+            // 左侧百分比（0~100%）
+            item {
+                Text(
+                    "${dlProgress.toInt()}%", fontSize = 13.sp, color = Color(0xFF4DA3FF),
+                    textAlign = TextAlign.Start,
+                    modifier = Modifier.fillMaxWidth(0.78f)
+                )
+            }
+            // 横向进度条：深色轨道 + 蓝色已完成 + 白色圆点滑块
             item {
                 Box(
-                    Modifier.fillMaxWidth(0.8f).height(7.dp).clip(CircleShape).background(Color(0xFF343434))
+                    Modifier.fillMaxWidth(0.78f).height(10.dp),
+                    contentAlignment = Alignment.CenterStart
                 ) {
+                    Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(Color(0xFF263845)))
                     Box(
-                        Modifier.fillMaxWidth((dlProgress / 100f).coerceIn(0.001f, 1f))
-                            .height(7.dp).clip(CircleShape).background(Color.White)
+                        Modifier.fillMaxWidth(pct.coerceAtLeast(0.001f)).height(4.dp)
+                            .clip(CircleShape).background(Color(0xFF4DA3FF))
                     )
+                    Box(
+                        Modifier.fillMaxWidth(pct.coerceAtLeast(0.001f)).height(10.dp),
+                        contentAlignment = Alignment.CenterEnd
+                    ) {
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(Color.White))
+                    }
                 }
             }
-            item { Text("下载线路：$dlLine", fontSize = 9.sp, color = Color(0xFF888888), textAlign = TextAlign.Center) }
-            item { Spacer(Modifier.size(4.dp)) }
+            item { Spacer(Modifier.size(8.dp)) }
+            item { Text("下载线路：$dlLine", fontSize = 11.sp, color = Color(0xFFC8D2DA), textAlign = TextAlign.Center) }
+            item { Spacer(Modifier.size(6.dp)) }
             item { UpdateDlgBtn("取消下载") { closeUpdateDialog() } }
         }
     }
@@ -605,12 +703,15 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun UpdateDlgBtn(text: String, onClick: () -> Unit) {
         Text(
-            text, fontSize = 11.sp, color = Color(0xFF4DA3FF),
+            text, fontSize = 11.sp, color = Color(0xFF7FC4FF),
             textAlign = TextAlign.Center,
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 5.dp)
+                .fillMaxWidth(0.86f)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xFF12293B))
+                .border(1.dp, Color(0xFF3D82C4), RoundedCornerShape(16.dp))
                 .clickable { onClick() }
+                .padding(vertical = 8.dp)
         )
     }
 
@@ -682,7 +783,7 @@ class MainActivity : ComponentActivity() {
         // 打开应用时自动检查更新（开关默认开，可在关于页关掉）
         if (autoCheckUpdate) {
             scope.launch {
-                kotlinx.coroutines.delay(1500)
+                kotlinx.coroutines.delay(100)
                 checkUpdate(false)
             }
         }
@@ -1629,9 +1730,20 @@ class MainActivity : ComponentActivity() {
                         if (processes.isNotEmpty() && !loading) loadProcesses(goList = false)
                         toast(if (showSysServices) "已显示系统服务进程" else "已隐藏系统服务进程")
                     },
-                    label = { Text(if (showSysServices) "系统服务：显示" else "系统服务：隐藏") },
+                    label = {
+                        // "(默认隐藏)" 用小字号 + 半角括号，主标题保持原样；整行强制不换行
+                        Text(
+                            buildAnnotatedString {
+                                append(if (showSysServices) "系统服务：显示" else "系统服务：隐藏")
+                                if (!showSysServices) {
+                                    withStyle(SpanStyle(fontSize = 10.sp)) { append("(默认隐藏)") }
+                                }
+                            },
+                            maxLines = 1, softWrap = false
+                        )
+                    },
                     secondaryLabel = {
-                        Text("默认隐藏，开启后仅在全部/仅系统可见", maxLines = 1)
+                        Text("显示后仅在全部/仅系统可见", maxLines = 1)
                     },
                     colors = ChipDefaults.secondaryChipColors(),
                     modifier = Modifier.fillMaxWidth()
@@ -1666,10 +1778,11 @@ class MainActivity : ComponentActivity() {
                             "检查更新", fontSize = 12.sp, color = Color(0xFF4DA3FF),
                             modifier = Modifier.clickable { checkUpdate(true) }
                         )
-                        Spacer(Modifier.weight(1f))
+                        Spacer(Modifier.size(8.dp))
                         Text(
-                            "v${BuildConfig.VERSION_NAME}（Build ${BuildConfig.VERSION_CODE}）",
-                            fontSize = 9.sp, color = Color(0xFF9FB0BD), maxLines = 1
+                            "v${BuildConfig.VERSION_NAME}（Build $buildSeq）",
+                            fontSize = 9.sp, color = Color(0xFF9FB0BD),
+                            maxLines = 1, softWrap = false
                         )
                     }
                     Spacer(Modifier.size(3.dp))
