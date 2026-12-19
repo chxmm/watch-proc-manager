@@ -1,0 +1,17 @@
+{
+  "package": "com.watch.xmm.procmanager",
+  "appName": "手表进程管家",
+  "versionName": "2.9.0",
+  "versionCode": 31,
+  "build": 31,
+  "date": "2026-12-19",
+  "apkUrl": "apk/watch-procmanager-v2.9.0.apk",
+  "size": 1047921,
+  "md5": "1d8fd705e9dd8ae357cf9ccaf6a68102",
+  "changelog": "修复 OPPO Watch X2 等机型表冠滚动跳太快、不连贯；优化 QQ 群二维码显示与扫码亮度；关于页新增反馈框、自动检查更新、查看已上锁的应用。",
+  "feedbackEmail": "xmm@chxmm.qzz.io",
+  "qqGroup": "253638004",
+  "qqGroupLink": "https://qm.qq.com/q/zfmWdnx6Zq",
+  "github": "https://github.com/chxmm/watch-proc-manager",
+  "sharePage": "https://workbuddy.link/p/Hayiq2drnCKr5HMIkLmDWC"
+}

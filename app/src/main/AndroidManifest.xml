@@ -11,6 +11,9 @@
     <!-- 表冠转动时的触觉反馈（普通权限，静默授予） -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- 应用内检查更新：拉取 GitHub / 发布页的版本清单 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

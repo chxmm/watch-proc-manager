@@ -41,7 +41,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -57,6 +59,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -88,6 +91,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
@@ -141,20 +145,38 @@ class MainActivity : ComponentActivity() {
     /** AndroidUiDispatcher 自带 MonotonicFrameClock（挂接 Choreographer），供 withFrameNanos 逐帧调度 */
     private val smoothScope = CoroutineScope(SupervisorJob() + AndroidUiDispatcher.CurrentThread)
 
+    // ---------- 表冠输入归一化 ----------
+    // 各厂商 AXIS_SCROLL 量纲不一致（OPPO Watch X2 高密度圆屏尤其明显）：
+    // 用短时间窗把连发事件合并成「一格」，累计量限幅 ±1，避免一次转动跨过大半个列表。
+    private var lastRotaryTime = 0L
+    private var rotaryWindowDelta = 0f
+    private val rotaryWindowMs = 50L
+
+    /** 每格位移按屏幕短边自适应，不再随 density 放大（466 屏约 60px） */
+    private fun rotaryPxPerNotch(): Float =
+        minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels) * 0.13f
+
     /** 把一次表冠转动换算成像素并滚动当前列表 */
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.action == MotionEvent.ACTION_SCROLL) {
             val delta = event.getAxisValue(MotionEvent.AXIS_SCROLL)
             val st = currentScrollState
             if (delta != 0f && st != null) {
-                val pxPerNotch = 42f * resources.displayMetrics.density
+                // 50ms 时间窗内合并连发事件：只取「本窗累计量的增量」，且累计量限幅 ±1
+                val now = SystemClock.uptimeMillis()
+                if (now - lastRotaryTime > rotaryWindowMs) rotaryWindowDelta = 0f
+                lastRotaryTime = now
+                val before = rotaryWindowDelta
+                rotaryWindowDelta = (rotaryWindowDelta + delta).coerceIn(-1f, 1f)
+                val eff = rotaryWindowDelta - before
+                if (eff == 0f) return true // 本窗已到一格上限，吞掉连发，避免跳太快
                 val stepMul = when (rotaryStep) {
                     0 -> 0.5f
                     2 -> 2f
                     else -> 1f
                 }
                 val sign = if (rotaryReversed) -1f else 1f
-                val px = delta * pxPerNotch * stepMul * sign
+                val px = eff * rotaryPxPerNotch() * stepMul * sign
                 vibrateTick()
                 if (smoothScroll) {
                     enqueueSmoothScroll(st, px)
@@ -204,11 +226,11 @@ class MainActivity : ComponentActivity() {
                 while (kotlin.math.abs(pendingPx) > 0.5f) {
                     withFrameNanos { } // 等待下一帧，保证与屏幕刷新同节奏
                     if (kotlin.math.abs(pendingPx) <= 0.5f) break
-                    val density = resources.displayMetrics.density
-                    // 每帧消费剩余量的 38%：起步快、收尾缓；连续快转时累积量增大、速度随之提高
-                    var c = pendingPx * 0.38f
-                    // 单帧上限，防止快速转动时跳变
-                    val maxPerFrame = 42f * density * 4f
+                    // 每帧消费剩余量的 16%：一次滚动约 260~310ms 完成，慢转有连续过渡；
+                    // 连续快转时累积量增大、速度随之提高，仍然跟手
+                    var c = pendingPx * 0.16f
+                    // 单帧上限收紧到约 1.8 格，防止快速转动时跳变
+                    val maxPerFrame = rotaryPxPerNotch() * 1.8f
                     c = c.coerceIn(-maxPerFrame, maxPerFrame)
                     // 剩余不足 2px 时一次吃完，避免无限小步拖尾
                     if (kotlin.math.abs(pendingPx) < 2f) c = pendingPx
@@ -221,6 +243,167 @@ class MainActivity : ComponentActivity() {
                 pendingPx = 0f
                 smoothJob = null
             }
+        }
+    }
+
+    // ---------- 自动检查更新 ----------
+    private var autoCheckUpdate by mutableStateOf(true)
+    private var updateInfo by mutableStateOf<UpdateInfo?>(null)
+    private var skipVersionCode by mutableStateOf(0)
+    private var updatePromptedThisSession by mutableStateOf(false)
+
+    private data class UpdateInfo(
+        val versionName: String, val versionCode: Int,
+        val changelog: String, val pageUrl: String, val apkUrl: String
+    )
+
+    // 更新源：发布页 version.json（主）+ GitHub raw version.json（备）
+    private val updateSources = listOf(
+        "https://a56551f245e5c23bc.app.workbuddy.host/version.json?sharecode=7EMBNV25LF",
+        "https://raw.githubusercontent.com/chxmm/watch-proc-manager/main/version.json"
+    )
+    private val updatePageUrl = "https://a56551f245e5c23bc.app.workbuddy.host/?sharecode=7EMBNV25LF"
+
+    private fun fetchUpdateText(url: String): String {
+        val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 6000
+        c.readTimeout = 6000
+        c.requestMethod = "GET"
+        try {
+            if (c.responseCode != 200) return ""
+            return c.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /** manual=true 为用户点「检查更新」，无论有无更新都给反馈 */
+    private fun checkUpdate(manual: Boolean) {
+        scope.launch {
+            var info: UpdateInfo? = null
+            for (u in updateSources) {
+                try {
+                    val text = withContext(Dispatchers.IO) { fetchUpdateText(u) }
+                    if (text.isBlank()) continue
+                    val j = org.json.JSONObject(text)
+                    val code = j.optInt("versionCode", 0)
+                    if (code <= 0) continue
+                    val base = u.substringBeforeLast("/") + "/"
+                    val apk = j.optString("apkUrl", "")
+                    info = UpdateInfo(
+                        j.optString("versionName", ""), code,
+                        j.optString("changelog", ""),
+                        if (u.contains("app.workbuddy.host")) updatePageUrl
+                        else "https://github.com/chxmm/watch-proc-manager",
+                        if (apk.startsWith("http")) apk else base + apk
+                    )
+                    break
+                } catch (_: Throwable) {
+                }
+            }
+            val found = info
+            if (found == null) {
+                if (manual) toast("检查更新失败，请稍后再试")
+                return@launch
+            }
+            if (found.versionCode > BuildConfig.VERSION_CODE &&
+                found.versionCode != skipVersionCode && !updatePromptedThisSession
+            ) {
+                updatePromptedThisSession = true
+                updateInfo = found
+            } else if (manual) {
+                toast("已是最新版本")
+            }
+        }
+    }
+
+    /** 更新对话框：上部应用介绍 + 下部 4 个按钮 */
+    @Composable
+    private fun UpdateDialog() {
+        val info = updateInfo ?: return
+        Box(
+            modifier = Modifier.fillMaxSize().background(Color(0xE6101418)).clickable { },
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xFF1B2833))
+                    .padding(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("发现新版本", fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                Text(
+                    "v${info.versionName}（Build ${info.versionCode}）",
+                    fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.size(6.dp))
+                Text(
+                    "手表进程管家 · 通过 Shizuku / Whizuku 管理 Wear OS 手表后台进程，支持进程查看、一键清理、应用锁与耗电统计",
+                    fontSize = 9.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
+                )
+                if (info.changelog.isNotBlank()) {
+                    Spacer(Modifier.size(4.dp))
+                    Text(
+                        info.changelog, fontSize = 9.sp,
+                        textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Spacer(Modifier.size(8.dp))
+                UpdateDlgBtn("立即更新") {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.apkUrl)))
+                    } catch (_: Throwable) {
+                        toast("无法打开下载链接")
+                    }
+                    updateInfo = null
+                }
+                UpdateDlgBtn("稍后") { updateInfo = null }
+                UpdateDlgBtn("本次不更新") {
+                    skipVersionCode = info.versionCode
+                    updateInfo = null
+                }
+                UpdateDlgBtn("关闭自动更新") {
+                    autoCheckUpdate = false
+                    prefs.edit().putBoolean("auto_check_update", false).apply()
+                    updateInfo = null
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun UpdateDlgBtn(text: String, onClick: () -> Unit) {
+        Text(
+            text, fontSize = 11.sp, color = Color(0xFF4DA3FF),
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 5.dp)
+                .clickable { onClick() }
+        )
+    }
+
+    /** 参考图样式的小开关：蓝色 track + 白色圆点，默认开 */
+    @Composable
+    private fun MiniSwitch(checked: Boolean, onToggle: () -> Unit) {
+        Box(
+            modifier = Modifier
+                .size(width = 26.dp, height = 14.dp)
+                .clip(CircleShape)
+                .background(if (checked) Color(0xFF2196F3) else Color(0xFF555555))
+                .clickable { onToggle() },
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(10.dp)
+                    .offset(x = if (checked) 14.dp else 2.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
         }
     }
 
@@ -251,9 +434,11 @@ class MainActivity : ComponentActivity() {
         smoothScroll = prefs.getBoolean("smooth_scroll", true)
         rotaryVibrate = prefs.getBoolean("rotary_vibrate", true)
         vibInterval = prefs.getInt("vib_interval", 120)
+        autoCheckUpdate = prefs.getBoolean("auto_check_update", true)
         batteryPerApp = prefs.getBoolean("battery_per_app", true)
         lockedApps = prefs.getString("locked_apps", "")!!
             .split(",").filter { it.isNotBlank() }.toSet()
+
 
         // 注册监听（sticky：立即回调一次当前状态）
         Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
@@ -262,9 +447,18 @@ class MainActivity : ComponentActivity() {
 
         refreshPermission()
 
+        // 打开应用时自动检查更新（开关默认开，可在关于页关掉）
+        if (autoCheckUpdate) {
+            scope.launch {
+                kotlinx.coroutines.delay(1500)
+                checkUpdate(false)
+            }
+        }
+
         setContent {
             MaterialTheme {
                 App()
+                UpdateDialog()
             }
         }
     }
@@ -429,6 +623,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun App() {
         when (screen) {
+            "locked" -> SwipeBack({ screen = "about" }) { LockedAppsScreen() }
             "list" -> SwipeBack({ screen = "home" }) { ListScreen() }
             "confirm" -> SwipeBack({ screen = detailFrom }) { ConfirmScreen() }
             "battery" -> SwipeBack({ screen = "home" }) { BatteryScreen() }
@@ -858,68 +1053,101 @@ class MainActivity : ComponentActivity() {
         else -> "中"
     }
 
+    /** 已上锁的应用：进入时拍快照，解锁后条目保留原位，退出页面后才刷新（防误触导致条目消失） */
+    @Composable
+    private fun LockedAppsScreen() {
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        val snapshot = remember { lockedApps.toList() }
+        ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
+            item { BackArrow(onBack = { screen = "about" }) }
+            item {
+                Text("已上锁的应用", fontSize = 15.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+            }
+            if (snapshot.isEmpty()) {
+                item {
+                    Text("暂无已上锁的应用", fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                }
+            } else {
+                snapshot.forEach { pkg ->
+                    item {
+                        val label = try {
+                            packageManager.getApplicationLabel(
+                                packageManager.getApplicationInfo(pkg, 0)
+                            ).toString()
+                        } catch (_: Throwable) {
+                            pkg
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AppIcon(pkg, label)
+                            Spacer(Modifier.size(8.dp))
+                            Text(label, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                            // 右侧解锁图标：点按即解锁；条目不重排、锁图标变为已解锁状态
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF1B2833))
+                                    .clickable { toggleLock(pkg) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                LockIcon(locked = pkg in lockedApps, size = 18.dp)
+                            }
+                        }
+                    }
+                }
+            }
+            item {
+                Chip(
+                    onClick = { screen = "about" },
+                    label = { Text("返回") },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+
     @Composable
     private fun AboutScreen() {
         var showQqGroupQr by remember { mutableStateOf(false) }
+        // 弹出群二维码时把本窗口亮度拉满方便扫码，收起/离开页面时恢复（不改系统全局亮度、无需权限）
+        DisposableEffect(showQqGroupQr) {
+            val lp = window.attributes
+            lp.screenBrightness = if (showQqGroupQr)
+                android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+            else
+                android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+            window.attributes = lp
+            onDispose {
+                val p = window.attributes
+                p.screenBrightness = android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = p
+            }
+        }
         val st = rememberScalingLazyListState()
         SideEffect { currentScrollState = st }
         ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
             item { BackArrow(onBack = { screen = "home" }) }
             item {
-                Text(
-                    "关于",
-                    fontSize = 15.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Text("关于", fontSize = 15.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
             }
             item {
-                Text(
-                    "手表进程管家",
-                    fontSize = 13.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Text("手表进程管家", fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
             }
+            // ---- 表冠 / 表圈设置 ----
             item {
-                Text(
-                    "v${BuildConfig.VERSION_NAME}（build ${BuildConfig.VERSION_CODE}）",
-                    fontSize = 10.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Text("表冠 / 表圈", fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
             }
-            item {
-                Text(
-                    "通过 Shizuku / Whizuku 以 shell 身份\n管理 Wear OS 手表的后台进程",
-                    fontSize = 9.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-            // ---- 表冠 / 表圈设置（从原设置页移入） ----
-            item {
-                Text(
-                    "表冠 / 表圈",
-                    fontSize = 11.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
+            // 查看已上锁的应用：表冠设置最上面一项（表冠振动上方）
             item {
                 Chip(
-                    onClick = {
-                        smoothScroll = !smoothScroll
-                        prefs.edit().putBoolean("smooth_scroll", smoothScroll).apply()
-                    },
-                    label = { Text(if (smoothScroll) "滚动模式：平滑惯性" else "滚动模式：跟手") },
-                    secondaryLabel = {
-                        Text(
-                            if (smoothScroll) "逐帧缓动，转动更丝滑\n点按切回跟手模式"
-                            else "每次转动立即移动固定距离\n点按切换到平滑惯性",
-                            maxLines = 2
-                        )
-                    },
+                    onClick = { screen = "locked" },
+                    label = { Text("查看已上锁的应用") },
+                    secondaryLabel = { Text("查看并解锁已保护的应用", maxLines = 1) },
                     colors = ChipDefaults.secondaryChipColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -973,40 +1201,71 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+            // 滚动模式：表冠设置最后一项，紧挨下面的平滑滚动介绍
+            item {
+                Chip(
+                    onClick = {
+                        smoothScroll = !smoothScroll
+                        prefs.edit().putBoolean("smooth_scroll", smoothScroll).apply()
+                    },
+                    label = { Text(if (smoothScroll) "滚动模式：平滑惯性" else "滚动模式：跟手") },
+                    secondaryLabel = {
+                        Text(
+                            if (smoothScroll) "逐帧缓动，转动更丝滑\n点按切回跟手模式"
+                            else "每次转动立即移动固定距离\n点按切换到平滑惯性",
+                            maxLines = 2
+                        )
+                    },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
             item {
                 Text(
-                    "三星虚拟旋转表圈与小米等实体表冠\n在系统中上报同一种旋转输入，本应用统一适配。\n\"平滑惯性\"为逐帧缓动滚动，更丝滑；\n若觉得拖尾过长可切回\"跟手\"模式。",
+                    "\"平滑惯性\"为逐帧缓动滚动，更丝滑；\n若觉得拖尾过长可切回\"跟手\"模式。",
                     fontSize = 9.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth()
                 )
             }
-            // ---- 反馈 ----
+            // ---- 反馈框：更新行在最上面，下面依次为反馈邮箱、QQ 反馈群 ----
             item {
-                Text(
-                    "反馈",
-                    fontSize = 11.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-            item {
-                Chip(
-                    onClick = { openFeedbackMail() },
-                    label = { Text("发送反馈邮件") },
-                    secondaryLabel = { Text("xmm@chxmm.qzz.io", maxLines = 1) },
-                    colors = ChipDefaults.secondaryChipColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-            item {
-                Chip(
-                    onClick = { showQqGroupQr = true },
-                    label = { Text("QQ 反馈群") },
-                    secondaryLabel = { Text("253638004 · 点按看群二维码", maxLines = 1) },
-                    colors = ChipDefaults.secondaryChipColors(),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF1B2833))
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    // 更新行：小开关（默认开）→ 检查更新 → 版本号 + build
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        MiniSwitch(checked = autoCheckUpdate) {
+                            autoCheckUpdate = !autoCheckUpdate
+                            prefs.edit().putBoolean("auto_check_update", autoCheckUpdate).apply()
+                        }
+                        Spacer(Modifier.size(6.dp))
+                        Text(
+                            "检查更新", fontSize = 12.sp, color = Color(0xFF4DA3FF),
+                            modifier = Modifier.clickable { checkUpdate(true) }
+                        )
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            "v${BuildConfig.VERSION_NAME}（Build ${BuildConfig.VERSION_CODE}）",
+                            fontSize = 9.sp, color = Color(0xFF9FB0BD), maxLines = 1
+                        )
+                    }
+                    Spacer(Modifier.size(8.dp))
+                    Text(
+                        "反馈邮箱  xmm@chxmm.qzz.io", fontSize = 11.sp,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                            .clickable { openFeedbackMail() }
+                    )
+                    Text(
+                        "QQ 反馈群  253638004", fontSize = 11.sp,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                            .clickable { showQqGroupQr = true }
+                    )
+                }
             }
             // ---- 开发者信息（左：文字；右：QQ 头像） ----
             item {
@@ -1066,7 +1325,8 @@ class MainActivity : ComponentActivity() {
                     painter = painterResource(R.drawable.qq_group_qr),
                     contentDescription = "QQ 反馈群二维码，点击收起",
                     contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
+                    // 圆屏内切正方形约为直径的 0.707 倍：缩到 0.7 才能让三个定位角标完整可见
+                    modifier = Modifier.fillMaxSize(0.7f)
                 )
             }
         }
