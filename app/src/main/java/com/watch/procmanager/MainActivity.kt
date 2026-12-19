@@ -126,13 +126,17 @@ class MainActivity : ComponentActivity() {
     // ---------- 表冠设置 ----------
     private lateinit var prefs: android.content.SharedPreferences
     private var rotaryReversed by mutableStateOf(false)
-    private var rotaryStep by mutableStateOf(1) // 0=小 1=中 2=大
+    private var rotaryStep by mutableStateOf(1) // 0=小 1=中 2=大 3=极大
     // 滚动模式：true=平滑惯性（逐帧缓动，丝滑）；false=跟手（每次转动立即移动固定距离）
     private var smoothScroll by mutableStateOf(true)
     // 表冠转动触觉反馈开关 + 振动间隔（毫秒，档位见 VIB_INTERVALS）
     private var rotaryVibrate by mutableStateOf(true)
     private var vibInterval by mutableStateOf(120)
     private val vibIntervals = intArrayOf(60, 120, 250, 500)
+    // 振动强度（幅度 1~255）：小70 / 中120 / 大185 / 极大255。三星线性马达偏弱可选更大档
+    private var vibStrength by mutableStateOf(120)
+    private val vibStrengths = intArrayOf(70, 120, 185, 255)
+    private fun strengthLabel(v: Int): String = when (v) { 70 -> "小"; 120 -> "中"; 185 -> "大"; 255 -> "极大"; else -> "中" }
 
     /** 当前可见页面的滚动状态，供表冠（rotary）事件驱动 */
     private var currentScrollState: ScalingLazyListState? = null
@@ -173,6 +177,7 @@ class MainActivity : ComponentActivity() {
                 val stepMul = when (rotaryStep) {
                     0 -> 0.5f
                     2 -> 2f
+                    3 -> 3f
                     else -> 1f
                 }
                 val sign = if (rotaryReversed) -1f else 1f
@@ -207,7 +212,7 @@ class MainActivity : ComponentActivity() {
             // 不用 EFFECT_TICK：三星等设备对预设效果可能静默忽略（不抛异常也无输出）。
             // 改用显式波形：8ms、幅度按硬件能力控制，物理上必然产生触感
             val effect = if (v.hasAmplitudeControl()) {
-                VibrationEffect.createWaveform(longArrayOf(0, 8), intArrayOf(0, 120), -1)
+                VibrationEffect.createWaveform(longArrayOf(0, 8), intArrayOf(0, vibStrength), -1)
             } else {
                 VibrationEffect.createWaveform(longArrayOf(0, 8), -1)
             }
@@ -434,11 +439,14 @@ class MainActivity : ComponentActivity() {
         smoothScroll = prefs.getBoolean("smooth_scroll", true)
         rotaryVibrate = prefs.getBoolean("rotary_vibrate", true)
         vibInterval = prefs.getInt("vib_interval", 120)
+        vibStrength = prefs.getInt("vib_strength", 120)
         autoCheckUpdate = prefs.getBoolean("auto_check_update", true)
         batteryPerApp = prefs.getBoolean("battery_per_app", true)
         lockedApps = prefs.getString("locked_apps", "")!!
             .split(",").filter { it.isNotBlank() }.toSet()
 
+        // 首次打开显示引导，完成后写入 guide_done 不再重复显示
+        if (!prefs.getBoolean("guide_done", false)) screen = "guide"
 
         // 注册监听（sticky：立即回调一次当前状态）
         Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
@@ -623,6 +631,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun App() {
         when (screen) {
+            "guide" -> GuideScreen()
             "locked" -> SwipeBack({ screen = "about" }) { LockedAppsScreen() }
             "list" -> SwipeBack({ screen = "home" }) { ListScreen() }
             "confirm" -> SwipeBack({ screen = detailFrom }) { ConfirmScreen() }
@@ -1050,6 +1059,7 @@ class MainActivity : ComponentActivity() {
     private fun stepLabel(s: Int): String = when (s) {
         0 -> "小（慢）"
         2 -> "大（快）"
+        3 -> "极大（最快）"
         else -> "中"
     }
 
@@ -1059,6 +1069,26 @@ class MainActivity : ComponentActivity() {
         val st = rememberScalingLazyListState()
         SideEffect { currentScrollState = st }
         val snapshot = remember { lockedApps.toList() }
+        // 独立补齐图标：icons 缓存原本只在 loadProcesses()/耗电页填充，直接进本页时为空、
+        // AppIcon 只能回退显示首字母，看起来就是「没有图标」。这里按快照补加载真实图标，
+        // 合并而非覆盖，与其他页面互不干扰。
+        LaunchedEffect(Unit) {
+            val missing = snapshot.filter { it !in icons }
+            if (missing.isNotEmpty()) {
+                val extra = withContext(Dispatchers.IO) {
+                    val m = HashMap<String, Bitmap>()
+                    missing.forEach { pkg ->
+                        try {
+                            m[pkg] = renderIcon(packageManager.getApplicationIcon(pkg))
+                        } catch (_: Exception) {
+                            // 取不到图标则让 AppIcon 回退显示首字
+                        }
+                    }
+                    m
+                }
+                if (extra.isNotEmpty()) icons = icons + extra
+            }
+        }
         ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
             item { BackArrow(onBack = { screen = "about" }) }
             item {
@@ -1082,7 +1112,7 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            AppIcon(pkg, label)
+                            AppIcon(pkg, label, size = 28.dp)
                             Spacer(Modifier.size(8.dp))
                             Text(label, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
                             // 右侧解锁图标：点按即解锁；条目不重排、锁图标变为已解锁状态
@@ -1105,6 +1135,129 @@ class MainActivity : ComponentActivity() {
                     onClick = { screen = "about" },
                     label = { Text("返回") },
                     colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+
+    /**
+     * 首次打开引导：顶上标注「引导模式」，把表冠设置项搬进来供逐项调试。
+     * 用 ScalingLazyColumn + SideEffect 挂 currentScrollState，表冠滚动可在此页直接测手感。
+     * 完成后写入 guide_done，之后不再显示；不套 SwipeBack，避免侧滑误退出。
+     */
+    @Composable
+    private fun GuideScreen() {
+        val st = rememberScalingLazyListState()
+        SideEffect { currentScrollState = st }
+        ScalingLazyColumn(state = st, modifier = Modifier.fillMaxSize()) {
+            item {
+                Text(
+                    "引导模式", fontSize = 15.sp, color = Color(0xFF4DA3FF),
+                    textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Text(
+                    "点按切换各项，转动表冠测试手感",
+                    fontSize = 9.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // 表冠振动
+            item {
+                Chip(
+                    onClick = {
+                        rotaryVibrate = !rotaryVibrate
+                        prefs.edit().putBoolean("rotary_vibrate", rotaryVibrate).apply()
+                    },
+                    label = { Text(if (rotaryVibrate) "表冠振动：开" else "表冠振动：关") },
+                    secondaryLabel = { Text("转动表圈/表冠时轻触反馈", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // 振动间隔
+            item {
+                Chip(
+                    onClick = {
+                        vibInterval = vibIntervals[(vibIntervals.indexOf(vibInterval) + 1) % vibIntervals.size]
+                        prefs.edit().putInt("vib_interval", vibInterval).apply()
+                    },
+                    enabled = rotaryVibrate,
+                    label = { Text("振动间隔：${vibInterval}ms") },
+                    secondaryLabel = { Text("转快时的震动频率，点按切换\n60=密集 / 120=适中 / 250=稀疏 / 500=很低", maxLines = 2) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = {
+                        vibStrength = vibStrengths[(vibStrengths.indexOf(vibStrength) + 1) % vibStrengths.size]
+                        prefs.edit().putInt("vib_strength", vibStrength).apply()
+                    },
+                    enabled = rotaryVibrate,
+                    label = { Text("振动强度：${strengthLabel(vibStrength)}") },
+                    secondaryLabel = { Text("点按切换：小/中/大/极大\n三星等马达偏弱可选更大档", maxLines = 2) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // 旋转方向
+            item {
+                Chip(
+                    onClick = {
+                        rotaryReversed = !rotaryReversed
+                        prefs.edit().putBoolean("rotary_reversed", rotaryReversed).apply()
+                    },
+                    label = { Text(if (rotaryReversed) "旋转方向：反转" else "旋转方向：正向") },
+                    secondaryLabel = { Text("点按切换（正转下滚 / 反转上滚）", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // 转动步进
+            item {
+                Chip(
+                    onClick = {
+                        rotaryStep = (rotaryStep + 1) % 4
+                        prefs.edit().putInt("rotary_step", rotaryStep).apply()
+                    },
+                    label = { Text("转动步进：${stepLabel(rotaryStep)}") },
+                    secondaryLabel = { Text("每格滚动的距离，点按循环切换", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // 滚动模式
+            item {
+                Chip(
+                    onClick = {
+                        smoothScroll = !smoothScroll
+                        prefs.edit().putBoolean("smooth_scroll", smoothScroll).apply()
+                    },
+                    label = { Text(if (smoothScroll) "滚动模式：平滑惯性" else "滚动模式：跟手") },
+                    secondaryLabel = {
+                        Text(
+                            if (smoothScroll) "逐帧缓动，转动更丝滑\n点按切回跟手模式"
+                            else "每次转动立即移动固定距离\n点按切换到平滑惯性",
+                            maxLines = 2
+                        )
+                    },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // 完成引导
+            item {
+                Chip(
+                    onClick = {
+                        prefs.edit().putBoolean("guide_done", true).apply()
+                        screen = "home"
+                    },
+                    label = { Text("完成引导，进入应用") },
+                    colors = ChipDefaults.primaryChipColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -1180,6 +1333,19 @@ class MainActivity : ComponentActivity() {
             item {
                 Chip(
                     onClick = {
+                        vibStrength = vibStrengths[(vibStrengths.indexOf(vibStrength) + 1) % vibStrengths.size]
+                        prefs.edit().putInt("vib_strength", vibStrength).apply()
+                    },
+                    enabled = rotaryVibrate,
+                    label = { Text("振动强度：${strengthLabel(vibStrength)}") },
+                    secondaryLabel = { Text("点按切换：小/中/大/极大\n三星等马达偏弱可选更大档", maxLines = 2) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            item {
+                Chip(
+                    onClick = {
                         rotaryReversed = !rotaryReversed
                         prefs.edit().putBoolean("rotary_reversed", rotaryReversed).apply()
                     },
@@ -1192,7 +1358,7 @@ class MainActivity : ComponentActivity() {
             item {
                 Chip(
                     onClick = {
-                        rotaryStep = (rotaryStep + 1) % 3
+                        rotaryStep = (rotaryStep + 1) % 4
                         prefs.edit().putInt("rotary_step", rotaryStep).apply()
                     },
                     label = { Text("转动步进：${stepLabel(rotaryStep)}") },
@@ -1235,13 +1401,14 @@ class MainActivity : ComponentActivity() {
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(18.dp))
                         .background(Color(0xFF1B2833))
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                        .padding(horizontal = 12.dp, vertical = 5.dp)
                 ) {
                     // 更新行：小开关（默认开）→ 检查更新 → 版本号 + build
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         MiniSwitch(checked = autoCheckUpdate) {
                             autoCheckUpdate = !autoCheckUpdate
                             prefs.edit().putBoolean("auto_check_update", autoCheckUpdate).apply()
+                            toast(if (autoCheckUpdate) "已开启自动检查更新" else "已关闭自动检查更新")
                         }
                         Spacer(Modifier.size(6.dp))
                         Text(
@@ -1254,15 +1421,20 @@ class MainActivity : ComponentActivity() {
                             fontSize = 9.sp, color = Color(0xFF9FB0BD), maxLines = 1
                         )
                     }
-                    Spacer(Modifier.size(8.dp))
+                    Spacer(Modifier.size(3.dp))
                     Text(
                         "反馈邮箱  xmm@chxmm.qzz.io", fontSize = 11.sp,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)
                             .clickable { openFeedbackMail() }
                     )
                     Text(
                         "QQ 反馈群  253638004", fontSize = 11.sp,
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)
+                            .clickable { showQqGroupQr = true }
+                    )
+                    Text(
+                        "（点击查看二维码）", fontSize = 9.sp, color = Color(0xFF9FB0BD),
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp)
                             .clickable { showQqGroupQr = true }
                     )
                 }
