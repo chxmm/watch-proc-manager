@@ -262,10 +262,10 @@ class MainActivity : ComponentActivity() {
     }
 
     // ---------- 自动检查更新 ----------
-    // 累计构建序号：从 v1.0 起按顺序累加的「第几个版本」（v3.4.0 = 第 39 个构建）。
+    // 累计构建序号：从 v1.0 起按顺序累加的「第几个版本」（v3.5.0 = 第 40 个构建）。
     // 与 versionCode 解耦：versionCode 为配合内测包测试更新曾人为跳号到 296/320，不代表真实迭代次数。
     // 以后正式发版时此值 +1。
-    private val buildSeq = 39
+    private val buildSeq = 40
     private var autoCheckUpdate by mutableStateOf(true)
     private var updateInfo by mutableStateOf<UpdateInfo?>(null)
     private var skipVersionCode by mutableStateOf(0)
@@ -1564,15 +1564,25 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxWidth()
                 )
             }
-            // 完成引导
+            // 开始使用：写入 guide_done，之后不再弹引导
             item {
                 Chip(
                     onClick = {
                         prefs.edit().putBoolean("guide_done", true).apply()
                         screen = "home"
                     },
-                    label = { Text("完成引导，进入应用") },
+                    label = { Text("开始使用") },
                     colors = ChipDefaults.primaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // 稍后再看：不写 guide_done，下次打开仍会弹引导
+            item {
+                Chip(
+                    onClick = { screen = "home" },
+                    label = { Text("稍后再看") },
+                    secondaryLabel = { Text("下次打开还会再问一次", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -1610,7 +1620,29 @@ class MainActivity : ComponentActivity() {
             item {
                 Text("表冠 / 表圈", fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
             }
-            // 查看已上锁的应用：表冠设置最上面一项（表冠振动上方）
+            // 重置引导：表冠设置区最上面一项，模仿「使用引导(第一次用？看一遍就会)」样式
+            // 点按清空 guide_done 并立即进入引导页，下次未完成前仍会弹出
+            item {
+                Chip(
+                    onClick = {
+                        prefs.edit().putBoolean("guide_done", false).apply()
+                        screen = "guide"
+                    },
+                    label = {
+                        Text(
+                            buildAnnotatedString {
+                                withStyle(SpanStyle(color = Color(0xFF4DA3FF))) { append("重置引导") }
+                                withStyle(SpanStyle(color = Color(0xFFAAAAAA), fontSize = 10.sp)) { append("(重看一遍)") }
+                            },
+                            maxLines = 1, softWrap = false
+                        )
+                    },
+                    secondaryLabel = { Text("点按重新观看新手引导", maxLines = 1) },
+                    colors = ChipDefaults.secondaryChipColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            // 查看已上锁的应用：表冠设置区（重置引导下方）
             item {
                 Chip(
                     onClick = { screen = "locked" },
